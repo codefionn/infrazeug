@@ -2871,6 +2871,8 @@ pub struct EnsureReverseProxyServiceInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_group_names: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_restrictions: Option<api::ReverseProxyServiceAccessRestrictions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<api::ReverseProxyServiceAuth>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen_port: Option<u16>,
@@ -2891,6 +2893,7 @@ impl Default for EnsureReverseProxyServiceInput {
             targets: Vec::new(),
             access_groups: None,
             access_group_names: None,
+            access_restrictions: None,
             auth: None,
             listen_port: None,
             pass_host_header: None,
@@ -2911,6 +2914,7 @@ pub struct EnsureReverseProxyServiceOutput {
     pub mode: Option<String>,
     pub targets: Vec<api::ReverseProxyServiceTarget>,
     pub access_groups: Option<Vec<String>>,
+    pub access_restrictions: Option<api::ReverseProxyServiceAccessRestrictions>,
     pub auth: Option<api::ReverseProxyServiceAuth>,
     pub listen_port: Option<u16>,
     pub pass_host_header: Option<bool>,
@@ -2929,6 +2933,7 @@ fn reverse_proxy_service_state(
         mode: service.mode,
         targets: service.targets.unwrap_or_default(),
         access_groups: service.access_groups,
+        access_restrictions: service.access_restrictions,
         auth: service.auth,
         listen_port: service.listen_port,
         pass_host_header: service.pass_host_header,
@@ -3046,6 +3051,7 @@ impl EnsureReverseProxyServiceInput {
     fn to_request(&self) -> api::ReverseProxyServiceRequest {
         api::ReverseProxyServiceRequest {
             access_groups: self.access_groups.clone(),
+            access_restrictions: self.access_restrictions.clone(),
             auth: self.auth.clone(),
             domain: self.domain.clone(),
             enabled: self.enabled,
@@ -3063,6 +3069,29 @@ impl EnsureReverseProxyServiceInput {
             ),
         }
     }
+}
+/// Compare access restrictions with absent and empty lists treated alike, so
+/// API responses that normalize `[]` to `null` (or the reverse) do not drift.
+fn access_restrictions_match(
+    current: Option<&api::ReverseProxyServiceAccessRestrictions>,
+    desired: Option<&api::ReverseProxyServiceAccessRestrictions>,
+) -> bool {
+    fn normalize(
+        restrictions: Option<&api::ReverseProxyServiceAccessRestrictions>,
+    ) -> api::ReverseProxyServiceAccessRestrictions {
+        fn list(values: Option<Vec<String>>) -> Option<Vec<String>> {
+            values.filter(|values| !values.is_empty())
+        }
+        let restrictions = restrictions.cloned().unwrap_or_default();
+        api::ReverseProxyServiceAccessRestrictions {
+            allowed_cidrs: list(restrictions.allowed_cidrs),
+            allowed_countries: list(restrictions.allowed_countries),
+            blocked_cidrs: list(restrictions.blocked_cidrs),
+            blocked_countries: list(restrictions.blocked_countries),
+            crowdsec_mode: restrictions.crowdsec_mode.filter(|mode| !mode.is_empty()),
+        }
+    }
+    normalize(current) == normalize(desired)
 }
 fn service_targets_match(
     current: &[api::ReverseProxyServiceTarget],
@@ -3146,6 +3175,13 @@ impl Resource for ReverseProxyServiceResource {
                     "targets",
                 ),
                 (!access_groups_match, "access_groups"),
+                (
+                    !access_restrictions_match(
+                        current.access_restrictions.as_ref(),
+                        spec.access_restrictions.as_ref(),
+                    ),
+                    "access_restrictions",
+                ),
                 (current.auth != spec.auth, "auth"),
                 (current.listen_port != spec.listen_port, "listen_port"),
                 (
@@ -3723,6 +3759,7 @@ mod tests {
                 ..Default::default()
             }],
             access_groups: None,
+            access_restrictions: None,
             auth: None,
             listen_port: None,
             pass_host_header: None,
@@ -3737,6 +3774,66 @@ mod tests {
         assert_eq!(
             resource.diff(&spec, &current),
             Drift::Drifted("enabled, targets".into())
+        );
+    }
+
+    #[test]
+    fn reverse_proxy_service_country_allowlist_drifts_and_empty_lists_do_not() {
+        let restrictions = |allowed_countries: Option<Vec<String>>| {
+            Some(api::ReverseProxyServiceAccessRestrictions {
+                allowed_countries,
+                ..Default::default()
+            })
+        };
+        let spec = EnsureReverseProxyServiceInput {
+            name: "home".into(),
+            domain: "home.codefionn.eu".into(),
+            access_restrictions: restrictions(Some(vec!["DE".into()])),
+            ..Default::default()
+        };
+        let current = EnsureReverseProxyServiceOutput {
+            id: "service-1".into(),
+            name: spec.name.clone(),
+            domain: spec.domain.clone(),
+            enabled: spec.enabled,
+            mode: Some(spec.mode.clone()),
+            targets: vec![],
+            access_groups: None,
+            access_restrictions: restrictions(Some(vec!["DE".into()])),
+            auth: None,
+            listen_port: None,
+            pass_host_header: None,
+            private: None,
+            rewrite_redirects: None,
+            terminated: false,
+        };
+        let resource = ReverseProxyServiceResource {
+            source: NetBirdClientSource::vault("x"),
+        };
+
+        assert_eq!(resource.diff(&spec, &current), Drift::InSync);
+        assert_eq!(
+            resource.diff(
+                &spec,
+                &EnsureReverseProxyServiceOutput {
+                    access_restrictions: restrictions(Some(vec!["US".into()])),
+                    ..current.clone()
+                }
+            ),
+            Drift::Drifted("access_restrictions".into())
+        );
+        assert_eq!(
+            resource.diff(
+                &EnsureReverseProxyServiceInput {
+                    access_restrictions: restrictions(Some(Vec::new())),
+                    ..spec.clone()
+                },
+                &EnsureReverseProxyServiceOutput {
+                    access_restrictions: None,
+                    ..current.clone()
+                },
+            ),
+            Drift::InSync
         );
     }
 

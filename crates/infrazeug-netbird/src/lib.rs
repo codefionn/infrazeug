@@ -58,5 +58,7 @@ pub use client::{client_from_env, NetBirdClientSource};
 pub use methods::*;
 pub use registry::method_registry;
 
-pub use infrazeug_ext_netbird_api::{Auth, NetBirdClient, NetBirdConfig};
+pub use infrazeug_ext_netbird_api::{
+    Auth, NetBirdClient, NetBirdConfig, ReverseProxyServiceAccessRestrictions,
+};
 pub use infrazeug_resource::{Drift, Resource, ResourceCtx, ResourceError, ResourceResult};

@@ -517,11 +517,33 @@ pub struct ReverseProxyServiceAuth {
     pub pin_auth: Option<serde_json::Value>,
 }
 
+/// Connection-level access restrictions for a reverse-proxy service.
+///
+/// Restrictions are evaluated on the client's source address before any
+/// authentication. A non-empty allowlist admits only matching clients, then the
+/// matching blocklist is applied. Country codes are ISO 3166-1 alpha-2 and need
+/// a GeoIP database on the proxy cluster (absent database fails closed).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReverseProxyServiceAccessRestrictions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_cidrs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_countries: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_cidrs: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_countries: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crowdsec_mode: Option<String>,
+}
+
 /// Values accepted when creating or updating a reverse-proxy service.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReverseProxyServiceRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_groups: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_restrictions: Option<ReverseProxyServiceAccessRestrictions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth: Option<ReverseProxyServiceAuth>,
     pub domain: String,
@@ -550,6 +572,7 @@ pub struct ReverseProxyService {
     pub enabled: Option<bool>,
     pub targets: Option<Vec<ReverseProxyServiceTarget>>,
     pub access_groups: Option<Vec<String>>,
+    pub access_restrictions: Option<ReverseProxyServiceAccessRestrictions>,
     pub auth: Option<ReverseProxyServiceAuth>,
     pub listen_port: Option<u16>,
     pub mode: Option<String>,
@@ -1053,6 +1076,7 @@ mod tests {
     #[test]
     fn reverse_proxy_service_request_uses_v077_wire_names() {
         let request = ReverseProxyServiceRequest {
+            access_restrictions: None,
             access_groups: None,
             auth: None,
             domain: "git.example.test".into(),
