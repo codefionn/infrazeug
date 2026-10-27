@@ -1,6 +1,10 @@
-//! `sbom` subcommand group: read-only queries over the local SBOM store.
+//! `sbom` subcommand group: queries over the local SBOM store and the
+//! vulnerability audit.
 //!
-//! Nothing here builds infra or opens a transport. [`run_sbom`] needs only
+//! Nothing here builds infra or opens a host transport. `sbom audit` is the
+//! only command that uses the network (OSV.dev, no credentials), and not with
+//! `--offline`; it also writes a `.vex.json` side file next to the audited
+//! snapshot. Everything else is read-only. [`run_sbom`] needs only
 //! the store location, so `cli::run` handles it before calling the playbook
 //! factory, and `cli::dispatch` (the stock binary path) never touches the
 //! bundle's infra for it. Usage errors (unknown machine, empty store, bad
@@ -8,28 +12,43 @@
 //! [`SbomCliError::Usage`] so tests can check them without exiting.
 
 use clap::Subcommand;
+use infrazeug_sbom::audit::{self, Finding, MachineReport, Severity, Unchecked, UNCHECKED_OFFLINE};
+use infrazeug_sbom::cache::Cache;
 use infrazeug_sbom::diff::{self, Diff};
+use infrazeug_sbom::ignore::Ignore;
 use infrazeug_sbom::query::{self, Hit};
-use infrazeug_sbom::{cyclonedx, spdx, time, Component, ComponentKind, Sbom, Store};
+use infrazeug_sbom::{
+    cyclonedx, osv, sarif, spdx, time, vex, Component, ComponentKind, Sbom, Store,
+};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::PathBuf;
 
 /// Exit code for usage errors.
 pub const SBOM_USAGE_EXIT: i32 = 2;
+/// Exit code of `sbom audit` when an active finding is at or above the threshold.
+pub const SBOM_FINDINGS_EXIT: i32 = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SbomCliError {
     /// Bad input or nothing to show; exit code 2.
     #[error("{0}")]
     Usage(String),
+    /// `sbom audit` found active vulnerabilities; the report is already
+    /// written. Exit code 1.
+    #[error("{0} active finding(s)")]
+    ActiveFindings(usize),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
 
 impl From<infrazeug_sbom::Error> for SbomCliError {
     fn from(e: infrazeug_sbom::Error) -> Self {
-        Self::Other(e.into())
+        match e {
+            // Bad configuration is the caller's to fix: exit 2, like usage errors.
+            infrazeug_sbom::Error::Config(m) => Self::Usage(m),
+            e => Self::Other(e.into()),
+        }
     }
 }
 
@@ -92,6 +111,57 @@ pub enum SbomCommands {
         #[arg(long, default_value = "table", value_parser = ["table", "json"], help = "Output format")]
         format: String,
     },
+    /// Check the latest snapshot of each machine against OSV.dev.
+    ///
+    /// Exit code 0: no active finding at or above --min-severity. 1: at least
+    /// one. 2: usage, configuration or network error.
+    Audit {
+        #[arg(long, help = "Only this machine")]
+        machine: Option<String>,
+        #[arg(
+            long,
+            value_name = "TS",
+            requires = "machine",
+            help = "Audit this snapshot (stamp like 20261027T101500Z) instead of the latest"
+        )]
+        at: Option<String>,
+        #[arg(long, help = "Use the cache only; never touch the network")]
+        offline: bool,
+        #[arg(long, default_value = "low", value_parser = ["low", "medium", "high", "critical"], help = "Lowest severity to report (unknown counts as medium)")]
+        min_severity: String,
+        #[arg(long, default_value = "table", value_parser = ["table", "json", "sarif"], help = "Output format")]
+        format: String,
+        #[arg(
+            long,
+            value_name = "PATH",
+            help = "Suppressions (default: ./.infrazeug/sbom-ignore.toml if present)"
+        )]
+        ignore_file: Option<PathBuf>,
+        #[arg(long, value_name = "PATH", help = "Write the report to this file")]
+        output: Option<PathBuf>,
+    },
+}
+
+/// Where `sbom audit` finds OSV, its cache and the clock.
+#[derive(Clone, Debug)]
+pub struct AuditEnv {
+    /// OSV base URL.
+    pub osv_url: String,
+    /// Cache directory; `None` means `$XDG_CACHE_HOME/infrazeug/osv`.
+    pub cache_dir: Option<PathBuf>,
+    /// Unix seconds.
+    pub now: i64,
+}
+
+impl AuditEnv {
+    /// `INFRAZEUG_OSV_URL`, the XDG cache and the system clock.
+    pub fn from_env() -> Self {
+        Self {
+            osv_url: osv::base_url(),
+            cache_dir: None,
+            now: time::unix_secs(std::time::SystemTime::now()),
+        }
+    }
 }
 
 /// Where the store lives: `--store <dir>` (a store root holding one directory
@@ -118,13 +188,51 @@ pub fn run_sbom(store: &Store, cmd: &SbomCommands) -> anyhow::Result<()> {
             eprintln!("error: {msg}");
             std::process::exit(SBOM_USAGE_EXIT);
         }
+        Err(SbomCliError::ActiveFindings(n)) => {
+            let _ = out.flush();
+            eprintln!("{n} active finding(s)");
+            std::process::exit(SBOM_FINDINGS_EXIT);
+        }
         Err(SbomCliError::Other(e)) => Err(e),
     }
 }
 
 /// Run an `sbom` command, writing to `out`.
 pub fn execute(store: &Store, cmd: &SbomCommands, out: &mut dyn Write) -> Res<()> {
+    execute_with(store, cmd, &AuditEnv::from_env(), out)
+}
+
+/// Like [`execute`], with the audit environment given explicitly.
+pub fn execute_with(
+    store: &Store,
+    cmd: &SbomCommands,
+    env: &AuditEnv,
+    out: &mut dyn Write,
+) -> Res<()> {
     match cmd {
+        SbomCommands::Audit {
+            machine,
+            at,
+            offline,
+            min_severity,
+            format,
+            ignore_file,
+            output,
+        } => audit_cmd(
+            store,
+            &AuditArgs {
+                machine: machine.as_deref(),
+                at: at.as_deref(),
+                offline: *offline,
+                min: Severity::parse_threshold(min_severity)
+                    .unwrap_or_else(|| unreachable!("clap restricts --min-severity")),
+                format,
+                ignore_file: ignore_file.as_deref(),
+                output: output.as_deref(),
+            },
+            env,
+            out,
+        ),
         SbomCommands::List { machine, format } => list(store, machine.as_deref(), format, out),
         SbomCommands::Show {
             machine,
@@ -511,4 +619,197 @@ fn diff_cmd(
         }
     }
     Ok(())
+}
+
+struct AuditArgs<'a> {
+    machine: Option<&'a str>,
+    at: Option<&'a str>,
+    offline: bool,
+    min: Severity,
+    format: &'a str,
+    ignore_file: Option<&'a std::path::Path>,
+    output: Option<&'a std::path::Path>,
+}
+
+const DEFAULT_IGNORE_FILE: &str = "./.infrazeug/sbom-ignore.toml";
+
+fn audit_cmd(store: &Store, a: &AuditArgs, env: &AuditEnv, out: &mut dyn Write) -> Res<()> {
+    // Pick the snapshots first: usage errors should not wait for the network.
+    let mut picked = Vec::new();
+    match a.machine {
+        Some(m) => {
+            let snaps = snapshots_of(store, m)?;
+            picked.push(match a.at {
+                Some(ts) => pick(&snaps, m, ts)?,
+                None => snaps[0].clone(),
+            });
+        }
+        None => {
+            let machines = store.machines()?;
+            if machines.is_empty() {
+                return usage(format!("no SBOM snapshots in {}", store.root().display()));
+            }
+            for m in machines {
+                picked.push(snapshots_of(store, &m)?.remove(0));
+            }
+        }
+    }
+    let today = time::rfc3339(env.now)[..10].to_string();
+    let ignore = match a.ignore_file {
+        Some(p) => Ignore::load(p, false, &today)?,
+        None => Ignore::load(std::path::Path::new(DEFAULT_IGNORE_FILE), true, &today)?,
+    };
+    for w in ignore.warnings() {
+        eprintln!("warning: {w}");
+    }
+    let mut sboms = Vec::new();
+    let mut queries = Vec::new();
+    for snap in &picked {
+        let sbom = load_sbom(store, snap)?;
+        queries.extend(audit::queries(&sbom));
+        sboms.push(sbom);
+    }
+    let cache = match &env.cache_dir {
+        Some(d) => Cache::new(d),
+        None => Cache::home()?,
+    };
+    let url = (!a.offline).then_some(env.osv_url.as_str());
+    let (answers, warnings) =
+        osv::resolve_blocking(&queries, url, &cache, env.now).map_err(|e| match e {
+            infrazeug_sbom::Error::Http(m) => SbomCliError::Usage(format!(
+                "network error: {m} (nothing audited; use --offline to audit from the cache)"
+            )),
+            e => e.into(),
+        })?;
+    for w in warnings {
+        eprintln!("warning: {w}");
+    }
+    let stamp = time::rfc3339(env.now);
+    let mut reports = Vec::new();
+    for (snap, sbom) in picked.iter().zip(&sboms) {
+        let report = audit::audit(
+            sbom,
+            &snap.timestamp,
+            &snap.path.display().to_string(),
+            &answers,
+            &ignore,
+        );
+        store.save_vex(snap, &vex::render(&report, &stamp))?;
+        reports.push(report);
+    }
+    let text = match a.format {
+        "json" => pretty(&audit::to_json(&reports, a.min)),
+        "sarif" => pretty(&sarif::render(&reports, a.min)),
+        _ => audit_table(&reports, a.min),
+    };
+    match a.output {
+        Some(p) => std::fs::write(p, text)?,
+        None => out.write_all(text.as_bytes())?,
+    }
+    match audit::active_count(&reports, a.min) {
+        0 => Ok(()),
+        n => Err(SbomCliError::ActiveFindings(n)),
+    }
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let head: String = s.chars().take(max - 3).collect();
+        format!("{head}...")
+    }
+}
+
+fn finding_row(f: &Finding, reason: bool) -> Vec<String> {
+    let mut r = vec![
+        f.machine.clone(),
+        f.name.clone(),
+        version_of(f.version.as_deref()),
+        f.id.clone(),
+        audit::first_cve(f).unwrap_or("-").to_string(),
+        match f.score {
+            Some(s) => format!("{} ({s:.1})", f.severity.label()),
+            None => f.severity.label().to_string(),
+        },
+        f.fixed.clone().unwrap_or_else(|| "-".into()),
+    ];
+    if reason {
+        r.push(f.suppressed.clone().unwrap_or_default());
+    }
+    r.push(truncate(&f.summary, 60));
+    r
+}
+
+fn version_of(v: Option<&str>) -> String {
+    v.unwrap_or("-").to_string()
+}
+
+fn audit_table(reports: &[MachineReport], min: Severity) -> String {
+    let mut s = String::new();
+    let active: Vec<&Finding> = reports.iter().flat_map(|r| r.active(min)).collect();
+    let suppressed: Vec<&Finding> = reports.iter().flat_map(|r| r.suppressed(min)).collect();
+    let unchecked: Vec<(&str, &Unchecked)> = reports
+        .iter()
+        .flat_map(|r| r.unchecked.iter().map(move |u| (r.machine.as_str(), u)))
+        .collect();
+    let head = [
+        "MACHINE", "PACKAGE", "VERSION", "VULN", "CVE", "SEVERITY", "FIXED",
+    ];
+    if active.is_empty() {
+        s.push_str(&format!(
+            "no active vulnerabilities at or above {}\n",
+            min.label()
+        ));
+    } else {
+        let rows: Vec<Vec<String>> = active.iter().map(|f| finding_row(f, false)).collect();
+        let mut h = head.to_vec();
+        h.push("SUMMARY");
+        s.push_str(&table(&h, &rows));
+    }
+    if !suppressed.is_empty() {
+        s.push_str("\nsuppressed:\n");
+        let rows: Vec<Vec<String>> = suppressed.iter().map(|f| finding_row(f, true)).collect();
+        let mut h = head.to_vec();
+        h.extend(["REASON", "SUMMARY"]);
+        s.push_str(&table(&h, &rows));
+    }
+    let offline: Vec<Vec<String>> = unchecked
+        .iter()
+        .filter(|(_, u)| u.reason == UNCHECKED_OFFLINE)
+        .map(|(m, u)| {
+            vec![
+                m.to_string(),
+                u.name.clone(),
+                version_of(u.version.as_deref()),
+                u.reason.clone(),
+            ]
+        })
+        .collect();
+    if !offline.is_empty() {
+        s.push('\n');
+        s.push_str(&table(
+            &["MACHINE", "PACKAGE", "VERSION", "STATUS"],
+            &offline,
+        ));
+    }
+    let mut groups: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for (_, u) in &unchecked {
+        if u.reason != UNCHECKED_OFFLINE {
+            *groups.entry(u.reason.as_str()).or_default() += 1;
+        }
+    }
+    if !groups.is_empty() {
+        let parts: Vec<String> = groups.iter().map(|(r, n)| format!("{n} x {r}")).collect();
+        s.push_str(&format!("\nunchecked: {}\n", parts.join("; ")));
+    }
+    s.push_str(&format!(
+        "\n{} active, {} suppressed, {} unchecked ({} machine(s), min severity {})\n",
+        active.len(),
+        suppressed.len(),
+        unchecked.len(),
+        reports.len(),
+        min.label()
+    ));
+    s
 }

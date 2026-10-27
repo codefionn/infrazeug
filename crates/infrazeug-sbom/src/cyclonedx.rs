@@ -171,16 +171,27 @@ pub(crate) fn sorted_components(sbom: &Sbom) -> Vec<&Component> {
     sorted
 }
 
+/// Each component with the `bom-ref` [`render`] gives it, in output order.
+/// Duplicates of one base get a `#n` suffix. Other documents (VEX) use this to
+/// point at the same components.
+pub fn component_refs(sbom: &Sbom) -> Vec<(&Component, String)> {
+    let mut used: HashMap<String, u32> = HashMap::new();
+    sorted_components(sbom)
+        .into_iter()
+        .map(|c| {
+            let base = ref_base(c);
+            let n = used.entry(base.clone()).or_insert(0);
+            *n += 1;
+            let bom_ref = if *n == 1 { base } else { format!("{base}#{n}") };
+            (c, bom_ref)
+        })
+        .collect()
+}
+
 /// Render CycloneDX 1.6 JSON (pretty, trailing newline).
 pub fn render(sbom: &Sbom, deterministic: bool) -> String {
-    let sorted = sorted_components(sbom);
-    let mut used: HashMap<String, u32> = HashMap::new();
     let mut components: Vec<Comp> = sbom.distro.iter().map(os_comp).collect();
-    for c in sorted {
-        let base = ref_base(c);
-        let n = used.entry(base.clone()).or_insert(0);
-        *n += 1;
-        let bom_ref = if *n == 1 { base } else { format!("{base}#{n}") };
+    for (c, bom_ref) in component_refs(sbom) {
         let mut properties = props(&c.properties);
         if let Some(a) = &c.arch {
             properties.insert(

@@ -11,6 +11,8 @@ use crate::time::{file_stamp, is_file_stamp, unix_secs};
 use crate::{Error, Result, SbomFormat};
 
 const SUFFIX: &str = ".cdx.json";
+/// Suffix of the VEX side file written by `sbom audit` next to a snapshot.
+pub const VEX_SUFFIX: &str = ".vex.json";
 const LATEST: &str = "latest.cdx.json";
 
 fn io<T>(path: &Path, r: std::io::Result<T>) -> Result<T> {
@@ -137,10 +139,37 @@ impl Store {
     }
 
     fn prune(&self, machine: &str) -> Result<()> {
-        for old in self.snapshots(machine)?.into_iter().skip(self.keep) {
+        let snaps = self.snapshots(machine)?;
+        for old in snaps.iter().skip(self.keep) {
             io(&old.path, std::fs::remove_file(&old.path))?;
+            remove_if_exists(&vex_path(&old.path))?;
+        }
+        // VEX files whose snapshot is gone (pruned by older code) go too.
+        let dir = self.machine_dir(machine);
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let name = e.file_name();
+                let Some(stamp) = name.to_str().and_then(|n| n.strip_suffix(VEX_SUFFIX)) else {
+                    continue;
+                };
+                if is_file_stamp(stamp) && !dir.join(format!("{stamp}{SUFFIX}")).exists() {
+                    remove_if_exists(&e.path())?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Where the VEX side file of `snap` lives.
+    pub fn vex_path(&self, snap: &Snapshot) -> PathBuf {
+        vex_path(&snap.path)
+    }
+
+    /// Write the VEX side file of `snap`. The snapshot itself is untouched.
+    pub fn save_vex(&self, snap: &Snapshot, body: &str) -> Result<PathBuf> {
+        let p = self.vex_path(snap);
+        write_atomic(&p, body)?;
+        Ok(p)
     }
 
     /// Store names (as returned by [`sanitize`]) of machines that have a
@@ -218,7 +247,21 @@ impl Store {
     }
 }
 
-fn write_atomic(path: &Path, body: &str) -> Result<()> {
+fn vex_path(snapshot: &Path) -> PathBuf {
+    let name = snapshot.file_name().and_then(OsStr::to_str).unwrap_or("");
+    let stem = name.strip_suffix(SUFFIX).unwrap_or(name);
+    snapshot.with_file_name(format!("{stem}{VEX_SUFFIX}"))
+}
+
+fn remove_if_exists(p: &Path) -> Result<()> {
+    match std::fs::remove_file(p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => io(p, r),
+    }
+}
+
+/// Write via a temp file and rename, so readers never see a partial file.
+pub(crate) fn write_atomic(path: &Path, body: &str) -> Result<()> {
     let tmp = path.with_extension("tmp");
     io(&tmp, std::fs::write(&tmp, body))?;
     io(path, std::fs::rename(&tmp, path))

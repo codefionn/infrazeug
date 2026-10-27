@@ -1,6 +1,7 @@
 //! Software bill of materials for infrazeug machines.
 //!
-//! Pure data and parsing only: no transport, no plan nodes. The apply hook (in
+//! Data and parsing, no plan nodes. Only [`osv`] (used by `sbom audit`) opens
+//! a network connection. The apply hook (in
 //! `infrazeug-api`) runs the read-only argv from [`commands`] on each machine
 //! after a successful apply, feeds the stdout text to the parsers here, and
 //! stores the CycloneDX 1.6 JSON from [`cyclonedx::render`] in a [`Store`].
@@ -15,21 +16,30 @@
 //! - [`cyclonedx`]: writer (deterministic mode) and reader
 //! - [`spdx`]: SPDX 2.3 JSON writer
 //! - [`glob`], [`query`], [`diff`]: read-side tools for the CLI
-//! - [`store`]: home store, retention, repo copy
+//! - [`store`]: home store, retention, repo copy, VEX side files
+//! - [`osv`], [`cvss`], [`cache`], [`ignore`], [`audit`], [`vex`], [`sarif`]:
+//!   vulnerability audit against OSV.dev
 
+pub mod audit;
+pub mod cache;
 pub mod cluster;
 pub mod commands;
+pub mod cvss;
 pub mod cyclonedx;
 pub mod diff;
 pub mod glob;
+pub mod ignore;
 pub mod model;
 pub mod osrelease;
+pub mod osv;
 pub mod packages;
 pub mod purl;
 pub mod query;
+pub mod sarif;
 pub mod spdx;
 pub mod store;
 pub mod time;
+pub mod vex;
 
 pub use model::{Component, ComponentKind, Distro, PackageManager, Sbom};
 pub use store::{Snapshot, Store};
@@ -74,6 +84,12 @@ pub enum Error {
         path: String,
         source: std::io::Error,
     },
+    /// Network or protocol failure talking to OSV.
+    #[error("osv: {0}")]
+    Http(String),
+    /// Bad ignore file or other configuration.
+    #[error("{0}")]
+    Config(String),
     #[error("neither XDG_DATA_HOME nor HOME is set to an absolute path")]
     NoDataHome,
 }

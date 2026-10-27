@@ -1,0 +1,73 @@
+{
+  "machines": [
+    {
+      "counts": {
+        "active": 3,
+        "suppressed": 0,
+        "unchecked": 2
+      },
+      "findings": [
+        {
+          "aliases": [
+            "CVE-2023-0001"
+          ],
+          "fixed": "3.0.10-1",
+          "id": "DSA-1",
+          "package": "libssl3",
+          "purl": "pkg:deb/debian/libssl3@3.0.9-1",
+          "score": 9.8,
+          "severity": "critical",
+          "summary": "DSA-1 summary",
+          "version": "3.0.9-1"
+        },
+        {
+          "aliases": [
+            "CVE-2023-0001"
+          ],
+          "fixed": "3.0.10-1",
+          "id": "DSA-1",
+          "package": "openssl",
+          "purl": "pkg:deb/debian/openssl@3.0.9-1",
+          "score": 9.8,
+          "severity": "critical",
+          "summary": "DSA-1 summary",
+          "version": "3.0.9-1"
+        },
+        {
+          "aliases": [],
+          "fixed": null,
+          "id": "CVE-2024-0002",
+          "package": "curl",
+          "purl": "pkg:deb/debian/curl@7.88.1-10",
+          "score": null,
+          "severity": "low",
+          "summary": "curl thing",
+          "version": "7.88.1-10"
+        }
+      ],
+      "machine": "web-1",
+      "path": "store/web-1/20261027T101500Z.cdx.json",
+      "snapshot": "20261027T101500Z",
+      "suppressed": [],
+      "unchecked": [
+        {
+          "name": "nginx",
+          "purl": "pkg:helm/nginx/nginx@1.2.0",
+          "reason": "helm chart: no OSV ecosystem",
+          "type": "helm",
+          "version": "1.2.0"
+        },
+        {
+          "name": "nginx",
+          "purl": "pkg:oci/nginx@sha256%3Aabc",
+          "reason": "container image: layers are not scanned",
+          "type": "image",
+          "version": "1.25"
+        }
+      ]
+    }
+  ],
+  "min_severity": "low",
+  "schema": "infrazeug-sbom-audit/1",
+  "source": "osv.dev"
+}
