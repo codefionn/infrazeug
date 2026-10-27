@@ -74,6 +74,36 @@ fn parse_round_trips() {
     let mut got = back.components;
     got.sort_by(|a, b| (a.kind, &a.name, &a.purl).cmp(&(b.kind, &b.name, &b.purl)));
     assert_eq!(got, want);
+    let libc = got.iter().find(|c| c.name == "libc6").unwrap();
+    assert_eq!(libc.properties["infrazeug:source-name"], "glibc");
+    assert_eq!(
+        libc.properties["infrazeug:source-version"],
+        "2.36-9+deb12u4"
+    );
+}
+
+#[test]
+fn apk_source_props_round_trip() {
+    let distro = osrelease::parse("ID=alpine\nVERSION_ID=3.19.1\n");
+    let components =
+        packages::parse_apk(include_str!("fixtures/apk-installed.txt"), distro.as_ref());
+    let s = Sbom {
+        machine: "alp-1".into(),
+        generated_at: None,
+        distro,
+        components,
+    };
+    let back = cyclonedx::parse(&cyclonedx::render(&s, true)).unwrap();
+    let c = back
+        .components
+        .iter()
+        .find(|c| c.name == "libstdc++")
+        .unwrap();
+    assert_eq!(c.properties["infrazeug:source-name"], "gcc");
+    assert_eq!(
+        c.properties["infrazeug:source-version"],
+        "13.2.1_git20231014-r0"
+    );
 }
 
 #[test]
