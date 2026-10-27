@@ -1,0 +1,238 @@
+//! Parsers for host package manager output (dpkg, apk, rpm).
+//!
+//! All parsers skip malformed lines instead of failing: a half-readable
+//! package list is still a useful SBOM.
+
+use std::collections::BTreeMap;
+
+use crate::model::{Component, ComponentKind, Distro, PackageManager};
+use crate::purl;
+
+fn package(
+    pm: PackageManager,
+    distro: Option<&Distro>,
+    name: &str,
+    version: &str,
+    arch: Option<&str>,
+    epoch: Option<&str>,
+) -> Component {
+    let full = match epoch {
+        Some(e) => format!("{e}:{version}"),
+        None => version.to_string(),
+    };
+    Component {
+        kind: ComponentKind::OsPackage,
+        name: name.to_string(),
+        version: Some(full),
+        purl: purl::os_package(pm, distro, name, version, arch, epoch),
+        arch: arch.map(str::to_string),
+        digest: None,
+        properties: BTreeMap::new(),
+    }
+}
+
+fn nonempty(s: &str) -> Option<&str> {
+    let s = s.trim();
+    (!s.is_empty() && s != "(none)").then_some(s)
+}
+
+/// Parse `dpkg-query -W -f '${Package}\t${Version}\t${Architecture}\t${db:Status-Abbrev}\n'`.
+///
+/// Rows whose status is not installed (`rc`, `un`, ...) are dropped. A leading
+/// `N:` in the version is the epoch and moves to the purl qualifier.
+pub fn parse_dpkg(out: &str, distro: Option<&Distro>) -> Vec<Component> {
+    out.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 3 {
+                return None;
+            }
+            if let Some(status) = f.get(3) {
+                if status.chars().nth(1) != Some('i') {
+                    return None;
+                }
+            }
+            let (name, ver, arch) = (nonempty(f[0])?, nonempty(f[1])?, nonempty(f[2]));
+            let (epoch, ver) = match ver.split_once(':') {
+                Some((e, v)) if !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()) => {
+                    (Some(e), v)
+                }
+                _ => (None, ver),
+            };
+            Some(package(
+                PackageManager::Dpkg,
+                distro,
+                name,
+                ver,
+                arch,
+                epoch,
+            ))
+        })
+        .collect()
+}
+
+/// Parse the apk installed database (`/lib/apk/db/installed`): blank-line
+/// separated blocks of `P:` name, `V:` version, `A:` architecture lines.
+pub fn parse_apk(db: &str, distro: Option<&Distro>) -> Vec<Component> {
+    let mut out = Vec::new();
+    let mut cur: (Option<&str>, Option<&str>, Option<&str>) = (None, None, None);
+    let mut flush = |cur: &mut (Option<&str>, Option<&str>, Option<&str>)| {
+        if let (Some(n), Some(v), arch) = *cur {
+            out.push(package(PackageManager::Apk, distro, n, v, arch, None));
+        }
+        *cur = (None, None, None);
+    };
+    for line in db.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            flush(&mut cur);
+        } else if let Some(v) = line.strip_prefix("P:") {
+            cur.0 = nonempty(v);
+        } else if let Some(v) = line.strip_prefix("V:") {
+            cur.1 = nonempty(v);
+        } else if let Some(v) = line.strip_prefix("A:") {
+            cur.2 = nonempty(v);
+        }
+    }
+    flush(&mut cur);
+    out
+}
+
+/// Parse `rpm -qa --queryformat '%{NAME}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n'`.
+///
+/// `(none)` epochs and architectures are treated as absent. `gpg-pubkey`
+/// entries are imported keys, not software, and are skipped.
+pub fn parse_rpm(out: &str, distro: Option<&Distro>) -> Vec<Component> {
+    out.lines()
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 5 {
+                return None;
+            }
+            let name = nonempty(f[0])?;
+            if name == "gpg-pubkey" {
+                return None;
+            }
+            let version = nonempty(f[2])?;
+            let ver = match nonempty(f[3]) {
+                Some(rel) => format!("{version}-{rel}"),
+                None => version.to_string(),
+            };
+            Some(package(
+                PackageManager::Rpm,
+                distro,
+                name,
+                &ver,
+                nonempty(f[4]),
+                nonempty(f[1]),
+            ))
+        })
+        .collect()
+}
+
+/// Dispatch to the parser for `pm`.
+pub fn parse(pm: PackageManager, out: &str, distro: Option<&Distro>) -> Vec<Component> {
+    match pm {
+        PackageManager::Dpkg => parse_dpkg(out, distro),
+        PackageManager::Apk => parse_apk(out, distro),
+        PackageManager::Rpm => parse_rpm(out, distro),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(id: &str, v: &str) -> Distro {
+        Distro {
+            id: id.into(),
+            version_id: Some(v.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dpkg_fixture() {
+        let c = parse_dpkg(
+            include_str!("../tests/fixtures/dpkg-query.txt"),
+            Some(&d("debian", "12")),
+        );
+        // rc (removed, config left) and malformed rows are dropped.
+        let names: Vec<_> = c.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["openssl", "libc6", "tzdata", "bash"]);
+        assert_eq!(
+            c[0].purl,
+            "pkg:deb/debian/openssl@3.0.11-1?arch=amd64&distro=debian-12"
+        );
+        assert_eq!(c[0].arch.as_deref(), Some("amd64"));
+        assert_eq!(
+            c[1].purl,
+            "pkg:deb/debian/libc6@2.36-9%2Bdeb12u4?arch=amd64&distro=debian-12"
+        );
+    }
+
+    #[test]
+    fn dpkg_epoch() {
+        let c = parse_dpkg(
+            include_str!("../tests/fixtures/dpkg-query.txt"),
+            Some(&d("debian", "12")),
+        );
+        let tz = c.iter().find(|c| c.name == "tzdata").unwrap();
+        assert_eq!(tz.version.as_deref(), Some("2:2024a-0+deb12u1"));
+        assert_eq!(
+            tz.purl,
+            "pkg:deb/debian/tzdata@2024a-0%2Bdeb12u1?arch=all&distro=debian-12&epoch=2"
+        );
+    }
+
+    #[test]
+    fn dpkg_without_status_column() {
+        let c = parse_dpkg("a\t1.0\tamd64\n", None);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].purl, "pkg:deb/a@1.0?arch=amd64");
+    }
+
+    #[test]
+    fn apk_fixture() {
+        let c = parse_apk(
+            include_str!("../tests/fixtures/apk-installed.txt"),
+            Some(&d("alpine", "3.19")),
+        );
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0].name, "musl");
+        assert_eq!(
+            c[0].purl,
+            "pkg:apk/alpine/musl@1.2.4-r2?arch=x86_64&distro=alpine-3.19"
+        );
+        assert_eq!(c[1].name, "libstdc++");
+        assert!(c[1].purl.contains("libstdc%2B%2B@"));
+        // Last block has no trailing blank line and no arch.
+        assert_eq!(c[2].name, "busybox");
+        assert_eq!(c[2].arch, None);
+    }
+
+    #[test]
+    fn rpm_fixture() {
+        let c = parse_rpm(
+            include_str!("../tests/fixtures/rpm-qa.txt"),
+            Some(&d("fedora", "40")),
+        );
+        let names: Vec<_> = c.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["bash", "glibc", "kernel-core"]);
+        // "(none)" epoch is absent, explicit epoch is a qualifier.
+        assert_eq!(c[0].version.as_deref(), Some("1:5.2.26-3.fc40"));
+        assert_eq!(
+            c[0].purl,
+            "pkg:rpm/fedora/bash@5.2.26-3.fc40?arch=x86_64&distro=fedora-40&epoch=1"
+        );
+        assert_eq!(c[1].version.as_deref(), Some("2.39-17.fc40"));
+        assert!(!c[1].purl.contains("epoch"));
+    }
+
+    #[test]
+    fn empty_inputs() {
+        assert!(parse_dpkg("", None).is_empty());
+        assert!(parse_apk("", None).is_empty());
+        assert!(parse_rpm("\n", None).is_empty());
+    }
+}

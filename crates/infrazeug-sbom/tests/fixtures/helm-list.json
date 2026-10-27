@@ -1,0 +1,4 @@
+[
+  {"name":"web","namespace":"default","revision":"3","updated":"2024-05-01 10:00:00.1 +0000 UTC","status":"deployed","chart":"nginx-15.1.0","app_version":"1.25.1"},
+  {"name":"prom","namespace":"monitoring","revision":"1","updated":"2024-05-02 10:00:00.1 +0000 UTC","status":"deployed","chart":"kube-prometheus-stack-58.2.1","app_version":""}
+]

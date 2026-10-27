@@ -1,0 +1,5 @@
+bash	1	5.2.26	3.fc40	x86_64
+glibc	(none)	2.39	17.fc40	x86_64
+gpg-pubkey	(none)	105ef944	65ca83d1	(none)
+broken
+kernel-core	(none)	6.8.5	301.fc40	aarch64

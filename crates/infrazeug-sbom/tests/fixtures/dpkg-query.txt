@@ -1,0 +1,6 @@
+openssl	3.0.11-1	amd64	ii 
+libc6	2.36-9+deb12u4	amd64	ii 
+old-thing	1.0	amd64	rc 
+garbage line
+tzdata	2:2024a-0+deb12u1	all	ii 
+bash	5.2.15-2+b2	amd64	hi 

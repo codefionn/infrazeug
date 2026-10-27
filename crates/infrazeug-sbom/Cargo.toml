@@ -1,0 +1,16 @@
+[package]
+name = "infrazeug-sbom"
+description = "Per-machine SBOM model, collectors' parsers, CycloneDX writer and snapshot store for infrazeug"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

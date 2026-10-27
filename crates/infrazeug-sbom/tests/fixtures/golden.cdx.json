@@ -1,0 +1,194 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:61970164-885b-5baa-90e7-cfc7fcc3320d",
+  "version": 1,
+  "metadata": {
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "infrazeug-sbom"
+        }
+      ]
+    },
+    "component": {
+      "type": "device",
+      "bom-ref": "machine:web-1",
+      "name": "web-1"
+    }
+  },
+  "components": [
+    {
+      "type": "operating-system",
+      "bom-ref": "os:debian-12",
+      "name": "debian",
+      "version": "12",
+      "properties": [
+        {
+          "name": "infrazeug:pretty-name",
+          "value": "Debian GNU/Linux 12 (bookworm)"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:deb/debian/bash@5.2.15-2%2Bb2?arch=amd64&distro=debian-12",
+      "name": "bash",
+      "version": "5.2.15-2+b2",
+      "purl": "pkg:deb/debian/bash@5.2.15-2%2Bb2?arch=amd64&distro=debian-12",
+      "properties": [
+        {
+          "name": "infrazeug:arch",
+          "value": "amd64"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:deb/debian/libc6@2.36-9%2Bdeb12u4?arch=amd64&distro=debian-12",
+      "name": "libc6",
+      "version": "2.36-9+deb12u4",
+      "purl": "pkg:deb/debian/libc6@2.36-9%2Bdeb12u4?arch=amd64&distro=debian-12",
+      "properties": [
+        {
+          "name": "infrazeug:arch",
+          "value": "amd64"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:deb/debian/openssl@3.0.11-1?arch=amd64&distro=debian-12",
+      "name": "openssl",
+      "version": "3.0.11-1",
+      "purl": "pkg:deb/debian/openssl@3.0.11-1?arch=amd64&distro=debian-12",
+      "properties": [
+        {
+          "name": "infrazeug:arch",
+          "value": "amd64"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:deb/debian/tzdata@2024a-0%2Bdeb12u1?arch=all&distro=debian-12&epoch=2",
+      "name": "tzdata",
+      "version": "2:2024a-0+deb12u1",
+      "purl": "pkg:deb/debian/tzdata@2024a-0%2Bdeb12u1?arch=all&distro=debian-12&epoch=2",
+      "properties": [
+        {
+          "name": "infrazeug:arch",
+          "value": "all"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "helm:monitoring/prom",
+      "name": "kube-prometheus-stack",
+      "version": "58.2.1",
+      "purl": "pkg:helm/kube-prometheus-stack@58.2.1",
+      "properties": [
+        {
+          "name": "infrazeug:helm:namespace",
+          "value": "monitoring"
+        },
+        {
+          "name": "infrazeug:helm:release",
+          "value": "prom"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "helm:default/web",
+      "name": "nginx",
+      "version": "15.1.0",
+      "purl": "pkg:helm/nginx@15.1.0",
+      "properties": [
+        {
+          "name": "infrazeug:helm:app-version",
+          "value": "1.25.1"
+        },
+        {
+          "name": "infrazeug:helm:namespace",
+          "value": "default"
+        },
+        {
+          "name": "infrazeug:helm:release",
+          "value": "web"
+        }
+      ]
+    },
+    {
+      "type": "container",
+      "bom-ref": "pkg:oci/busybox?repository_url=docker.io/library/busybox&tag=latest",
+      "name": "docker.io/library/busybox",
+      "version": "latest",
+      "purl": "pkg:oci/busybox?repository_url=docker.io/library/busybox&tag=latest",
+      "properties": [
+        {
+          "name": "infrazeug:namespaces",
+          "value": "prod"
+        }
+      ]
+    },
+    {
+      "type": "container",
+      "bom-ref": "pkg:oci/nginx@sha256%3A244fd47e07d1004f0aed9c156aa09083c82bf8944eceb67c946ff7430510a77b?repository_url=docker.io/library/nginx&tag=1.25",
+      "name": "docker.io/library/nginx",
+      "version": "1.25",
+      "purl": "pkg:oci/nginx@sha256%3A244fd47e07d1004f0aed9c156aa09083c82bf8944eceb67c946ff7430510a77b?repository_url=docker.io/library/nginx&tag=1.25",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "244fd47e07d1004f0aed9c156aa09083c82bf8944eceb67c946ff7430510a77b"
+        }
+      ],
+      "properties": [
+        {
+          "name": "infrazeug:namespaces",
+          "value": "default,prod"
+        }
+      ]
+    },
+    {
+      "type": "container",
+      "bom-ref": "pkg:oci/pinned@sha256%3Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?repository_url=ghcr.io/o/pinned",
+      "name": "ghcr.io/o/pinned",
+      "purl": "pkg:oci/pinned@sha256%3Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa?repository_url=ghcr.io/o/pinned",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "infrazeug:namespaces",
+          "value": "prod"
+        }
+      ]
+    },
+    {
+      "type": "container",
+      "bom-ref": "pkg:oci/pause@sha256%3Abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb?repository_url=registry.k8s.io/pause&tag=3.9",
+      "name": "registry.k8s.io/pause",
+      "version": "3.9",
+      "purl": "pkg:oci/pause@sha256%3Abbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb?repository_url=registry.k8s.io/pause&tag=3.9",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      ],
+      "properties": [
+        {
+          "name": "infrazeug:namespaces",
+          "value": "default"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+C:Q1abc=
+P:musl
+V:1.2.4-r2
+A:x86_64
+S:383152
+T:the musl c library (libc) implementation
+
+C:Q1def=
+P:libstdc++
+V:13.2.1_git20231014-r0
+A:x86_64
+o:gcc
+
+P:busybox
+V:1.36.1-r15

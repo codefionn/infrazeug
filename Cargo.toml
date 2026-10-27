@@ -27,6 +27,7 @@ members = [
     "crates/infrazeug-k8s",
     "crates/infrazeug-kubectl",
     "crates/infrazeug-helm",
+    "crates/infrazeug-sbom",
     "crates/infrazeug-build",
     "crates/infrazeug-pull",
     "crates/infrazeug-bootstrap",
@@ -157,6 +158,7 @@ infrazeug-bootstrap = { path = "crates/infrazeug-bootstrap" }
 infrazeug-k8s = { path = "crates/infrazeug-k8s" }
 infrazeug-kubectl = { path = "crates/infrazeug-kubectl" }
 infrazeug-helm = { path = "crates/infrazeug-helm" }
+infrazeug-sbom = { path = "crates/infrazeug-sbom" }
 infrazeug-templates = { path = "crates/infrazeug-templates" }
 infrazeug-templates-macros = { path = "crates/infrazeug-templates-macros" }
 infrazeug-migrate = { path = "crates/infrazeug-migrate" }
