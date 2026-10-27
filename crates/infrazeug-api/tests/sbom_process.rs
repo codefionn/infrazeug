@@ -185,3 +185,25 @@ fn audit_config_errors_and_expired_warning_exit_codes() {
     );
     assert_eq!(sup.status.code(), Some(0), "{sup:?}");
 }
+
+#[test]
+fn audit_missing_ignore_file_exits_2() {
+    let d = tempfile::tempdir().unwrap();
+    let st = infrazeug_sbom::Store::new(d.path());
+    let sbom = infrazeug_sbom::Sbom {
+        machine: "m1".into(),
+        generated_at: None,
+        distro: None,
+        components: Vec::new(),
+    };
+    st.save("m1", &infrazeug_sbom::cyclonedx::render(&sbom, false))
+        .unwrap();
+    let out = probe()
+        .args(["sbom", "audit", "--offline", "--store"])
+        .arg(d.path())
+        .arg("--ignore-file")
+        .arg(d.path().join("nope.toml"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}

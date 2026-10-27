@@ -633,7 +633,16 @@ struct AuditArgs<'a> {
 
 const DEFAULT_IGNORE_FILE: &str = "./.infrazeug/sbom-ignore.toml";
 
+/// Exit 1 means "active findings", so every other failure (bad ignore file,
+/// corrupt snapshot, unwritable output) must exit 2.
 fn audit_cmd(store: &Store, a: &AuditArgs, env: &AuditEnv, out: &mut dyn Write) -> Res<()> {
+    audit_inner(store, a, env, out).map_err(|e| match e {
+        SbomCliError::Other(e) => SbomCliError::Usage(format!("{e:#}")),
+        e => e,
+    })
+}
+
+fn audit_inner(store: &Store, a: &AuditArgs, env: &AuditEnv, out: &mut dyn Write) -> Res<()> {
     // Pick the snapshots first: usage errors should not wait for the network.
     let mut picked = Vec::new();
     match a.machine {

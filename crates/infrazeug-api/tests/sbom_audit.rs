@@ -356,13 +356,15 @@ fn suppressions_and_config_errors() {
         other => panic!("{other:?}"),
     }
     let missing = dir.path().join("nope.toml");
-    assert!(run(
-        &e,
-        &ae,
-        &["--offline", "--ignore-file", missing.to_str().unwrap()]
-    )
-    .0
-    .is_err());
+    assert!(matches!(
+        run(
+            &e,
+            &ae,
+            &["--offline", "--ignore-file", missing.to_str().unwrap()]
+        )
+        .0,
+        Err(SbomCliError::Usage(_))
+    ));
 }
 
 #[test]
