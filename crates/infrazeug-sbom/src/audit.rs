@@ -80,7 +80,7 @@ impl Severity {
 
     /// Map a database string such as `LOW`, `MODERATE`, `negligible`.
     fn from_label(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        match s.trim().trim_end_matches('*').trim().to_ascii_lowercase().as_str() {
             "negligible" | "unimportant" | "low" => Some(Self::Low),
             "moderate" | "medium" => Some(Self::Medium),
             "important" | "high" => Some(Self::High),
@@ -105,9 +105,11 @@ pub fn severity_of(v: &Value) -> (Severity, Option<f64>) {
         return (Severity::from_score(score), Some(score));
     }
     let label = |o: &Value| {
-        o.get("severity")
-            .and_then(Value::as_str)
-            .and_then(Severity::from_label)
+        ["severity", "urgency", "priority"].iter().find_map(|k| {
+            o.get(*k)
+                .and_then(Value::as_str)
+                .and_then(Severity::from_label)
+        })
     };
     if let Some(s) = v.get("database_specific").and_then(label) {
         return (s, None);
@@ -221,7 +223,7 @@ pub fn target(distro: Option<&Distro>, c: &Component) -> Target {
         Some(v) => Target::Query(Query {
             ecosystem,
             name: name.clone(),
-            version: osv::strip_epoch(v).to_string(),
+            version: v.clone(),
         }),
         None => Target::Unchecked("no version".into()),
     }
@@ -473,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn queries_use_source_name_and_strip_epoch() {
+    fn queries_use_source_name_and_keep_epoch() {
         let sbom = Sbom {
             machine: "m".into(),
             generated_at: None,
@@ -488,7 +490,7 @@ mod tests {
         assert_eq!(q.len(), 2, "deduplicated: {q:?}");
         assert_eq!(q[0].name, "curl");
         assert_eq!(q[1].name, "openssl");
-        assert_eq!(q[1].version, "3.0.9-1");
+        assert_eq!(q[1].version, "1:3.0.9-1");
         assert_eq!(q[1].ecosystem, "Debian:12");
     }
 
@@ -500,6 +502,10 @@ mod tests {
         assert_eq!(severity_of(&v), (Severity::Medium, None));
         let v = json!({"affected": [{"ecosystem_specific": {"severity": "unimportant"}}]});
         assert_eq!(severity_of(&v), (Severity::Low, None));
+        let v = json!({"affected": [{"ecosystem_specific": {"urgency": "high**"}}]});
+        assert_eq!(severity_of(&v), (Severity::High, None));
+        let v = json!({"affected": [{"ecosystem_specific": {"urgency": "not yet assigned"}}]});
+        assert_eq!(severity_of(&v), (Severity::Unknown, None));
         // A v4-only advisory has no usable vector and no label.
         let v = json!({"severity": [{"type": "CVSS_V4", "score": "CVSS:4.0/AV:N"}]});
         assert_eq!(severity_of(&v), (Severity::Unknown, None));

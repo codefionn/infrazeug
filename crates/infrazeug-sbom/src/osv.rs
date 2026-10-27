@@ -78,14 +78,6 @@ pub fn ecosystem(d: &Distro) -> Option<String> {
     }
 }
 
-/// Drop a leading `N:` epoch.
-pub fn strip_epoch(v: &str) -> &str {
-    match v.split_once(':') {
-        Some((e, rest)) if !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()) => rest,
-        _ => v,
-    }
-}
-
 /// HTTP client for the two OSV endpoints the audit needs.
 #[derive(Clone, Debug)]
 pub struct Client {
@@ -337,10 +329,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn epoch_is_stripped() {
-        assert_eq!(strip_epoch("1:2.3-4"), "2.3-4");
-        assert_eq!(strip_epoch("2.3-4"), "2.3-4");
-        assert_eq!(strip_epoch("a:b"), "a:b");
-    }
 }
