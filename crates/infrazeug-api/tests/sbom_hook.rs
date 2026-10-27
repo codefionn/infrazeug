@@ -167,6 +167,22 @@ async fn hook_switches_and_outputs() {
     std::env::set_var("PATH", old_path);
 }
 
+/// A guarded probe command (`sh -c 'command -v "$1" ...' sh <program> ...`).
+fn probe_program(argv: &[String]) -> Option<&str> {
+    (argv.first().map(String::as_str) == Some("sh")
+        && argv.get(2).is_some_and(|s| s.contains("command -v")))
+    .then(|| argv.get(4).map(String::as_str))
+    .flatten()
+}
+
+fn exit(code: i32, stdout: &str) -> ExecOutput {
+    ExecOutput {
+        exit_code: code,
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: Vec::new(),
+    }
+}
+
 /// Fake executor: Debian host answers; machines in `broken` always error.
 struct FakeExec {
     broken: Vec<MachineId>,
@@ -181,6 +197,9 @@ impl OpExecutor for FakeExec {
         let ShellOp::Run { argv, .. } = op else {
             return Err(ShellError::Other("unexpected op".into()));
         };
+        if probe_program(argv).is_some() {
+            return Ok(exit(127, ""));
+        }
         let out = match argv[0].as_str() {
             "sh" => "ID=debian\nVERSION_ID=\"12\"\n",
             "dpkg-query" => "openssl\t3.0.11-1\tamd64\tii \n",
@@ -253,6 +272,9 @@ struct RecExec {
 impl OpExecutor for RecExec {
     async fn execute(&self, id: MachineId, op: &ShellOp) -> ShellResult<ExecOutput> {
         if let ShellOp::Run { argv, .. } = op {
+            if probe_program(argv).is_some() {
+                return Ok(exit(127, ""));
+            }
             if argv
                 .iter()
                 .take(6)

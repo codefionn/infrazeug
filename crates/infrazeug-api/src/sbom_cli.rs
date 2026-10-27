@@ -91,7 +91,7 @@ pub enum SbomCommands {
         pattern: String,
         #[arg(long, help = "Only this machine")]
         machine: Option<String>,
-        #[arg(long = "type", value_name = "TYPE", value_parser = ["os", "helm", "image"], help = "Only this component type")]
+        #[arg(long = "type", value_name = "TYPE", value_parser = ["os", "helm", "image", "app"], help = "Only this component type")]
         kind: Option<String>,
         #[arg(
             long,
@@ -271,7 +271,8 @@ fn parse_kind(s: &str) -> Res<ComponentKind> {
         "os" => Ok(ComponentKind::OsPackage),
         "helm" => Ok(ComponentKind::HelmChart),
         "image" => Ok(ComponentKind::ContainerImage),
-        _ => usage(format!("unknown type `{s}` (use os, helm or image)")),
+        "app" => Ok(ComponentKind::Application),
+        _ => usage(format!("unknown type `{s}` (use os, helm, image or app)")),
     }
 }
 
@@ -280,6 +281,7 @@ fn kind_name(k: ComponentKind) -> &'static str {
         ComponentKind::OsPackage => "os",
         ComponentKind::HelmChart => "helm",
         ComponentKind::ContainerImage => "image",
+        ComponentKind::Application => "app",
     }
 }
 
@@ -326,7 +328,7 @@ fn version(c: &Component) -> String {
 }
 
 fn component_json(c: &Component) -> Value {
-    json!({
+    let mut v = json!({
         "type": kind_name(c.kind),
         "name": c.name,
         "version": c.version,
@@ -334,7 +336,32 @@ fn component_json(c: &Component) -> Value {
         "arch": c.arch,
         "digest": c.digest,
         "properties": c.properties,
-    })
+    });
+    if !c.children.is_empty() {
+        v["children"] = Value::Array(c.children.iter().map(component_json).collect());
+    }
+    v
+}
+
+fn item_json(i: &diff::Item) -> Value {
+    let mut v = component_json(&i.component);
+    if let Some(p) = &i.parent {
+        v["via"] = json!(p);
+    }
+    v
+}
+
+/// Rows of `show` for `cs`, children indented under their parent.
+fn show_rows(cs: &[Component], depth: usize, rows: &mut Vec<Vec<String>>) {
+    for c in cs {
+        rows.push(vec![
+            kind_name(c.kind).to_string(),
+            format!("{}{}", "  ".repeat(depth), c.name),
+            version(c),
+            c.purl.clone(),
+        ]);
+        show_rows(&c.children, depth + 1, rows);
+    }
 }
 
 fn load_sbom(store: &Store, snap: &infrazeug_sbom::Snapshot) -> Res<Sbom> {
@@ -459,18 +486,8 @@ fn show(
         }
         _ => {
             let sbom = cyclonedx::parse(&raw)?;
-            let rows: Vec<Vec<String>> = sbom
-                .components
-                .iter()
-                .map(|c| {
-                    vec![
-                        kind_name(c.kind).to_string(),
-                        c.name.clone(),
-                        version(c),
-                        c.purl.clone(),
-                    ]
-                })
-                .collect();
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            show_rows(&sbom.components, 0, &mut rows);
             table(&["TYPE", "NAME", "VERSION", "PURL"], &rows)
         }
     };
@@ -500,11 +517,17 @@ fn query_cmd(
                 let mut c = component_json(&h.component);
                 c["machine"] = json!(h.machine);
                 c["snapshot"] = json!(h.timestamp);
+                if let Some(p) = &h.parent {
+                    c["via"] = json!(p.name);
+                }
                 c
             })
             .collect();
         out.write_all(pretty(&Value::Array(v)).as_bytes())?;
     } else {
+        // The VIA column (containing image or application) only appears when
+        // a hit is nested, so output without nesting is unchanged.
+        let via = hits.iter().any(|h| h.parent.is_some());
         let rows: Vec<Vec<String>> = hits
             .iter()
             .map(|h| {
@@ -517,15 +540,21 @@ fn query_cmd(
                     version(&h.component),
                     h.component.purl.clone(),
                 ]);
+                if via {
+                    r.push(h.parent.as_ref().map_or("-".into(), |p| p.name.clone()));
+                }
                 r
             })
             .collect();
-        let header: &[&str] = if all {
-            &["MACHINE", "SNAPSHOT", "NAME", "VERSION", "PURL"]
+        let mut header: Vec<&str> = if all {
+            vec!["MACHINE", "SNAPSHOT", "NAME", "VERSION", "PURL"]
         } else {
-            &["MACHINE", "NAME", "VERSION", "PURL"]
+            vec!["MACHINE", "NAME", "VERSION", "PURL"]
         };
-        out.write_all(table(header, &rows).as_bytes())?;
+        if via {
+            header.push("VIA");
+        }
+        out.write_all(table(&header, &rows).as_bytes())?;
     }
     Ok(())
 }
@@ -561,14 +590,20 @@ fn diff_cmd(
             "machine": snaps[0].machine,
             "from": snap_a.timestamp,
             "to": snap_b.timestamp,
-            "added": d.added.iter().map(component_json).collect::<Vec<_>>(),
-            "removed": d.removed.iter().map(component_json).collect::<Vec<_>>(),
-            "changed": d.changed.iter().map(|c| json!({
-                "type": kind_name(c.after.kind),
-                "name": c.after.name,
-                "before": component_json(&c.before),
-                "after": component_json(&c.after),
-            })).collect::<Vec<_>>(),
+            "added": d.added.iter().map(item_json).collect::<Vec<_>>(),
+            "removed": d.removed.iter().map(item_json).collect::<Vec<_>>(),
+            "changed": d.changed.iter().map(|c| {
+                let mut v = json!({
+                    "type": kind_name(c.after.kind),
+                    "name": c.after.name,
+                    "before": component_json(&c.before),
+                    "after": component_json(&c.after),
+                });
+                if let Some(p) = &c.parent {
+                    v["via"] = json!(p);
+                }
+                v
+            }).collect::<Vec<_>>(),
         });
         out.write_all(pretty(&v).as_bytes())?;
     } else {
@@ -578,19 +613,18 @@ fn diff_cmd(
             snaps[0].machine, snap_a.timestamp, snap_b.timestamp
         )?;
         let mut rows: Vec<Vec<String>> = Vec::new();
-        let row = |sign: &str, c: &Component, ver: String| {
-            vec![
-                sign.to_string(),
-                kind_name(c.kind).to_string(),
-                c.name.clone(),
-                ver,
-            ]
+        let row = |sign: &str, c: &Component, parent: &Option<String>, ver: String| {
+            let name = match parent {
+                Some(p) => format!("{} (in {p})", c.name),
+                None => c.name.clone(),
+            };
+            vec![sign.to_string(), kind_name(c.kind).to_string(), name, ver]
         };
-        for c in &d.added {
-            rows.push(row("+", c, version(c)));
+        for i in &d.added {
+            rows.push(row("+", &i.component, &i.parent, version(i)));
         }
-        for c in &d.removed {
-            rows.push(row("-", c, version(c)));
+        for i in &d.removed {
+            rows.push(row("-", &i.component, &i.parent, version(i)));
         }
         for ch in &d.changed {
             let ver = if ch.before.version == ch.after.version {
@@ -603,7 +637,7 @@ fn diff_cmd(
             } else {
                 format!("{} -> {}", version(&ch.before), version(&ch.after))
             };
-            rows.push(row("~", &ch.after, ver));
+            rows.push(row("~", &ch.after, &ch.parent, ver));
         }
         if rows.is_empty() {
             writeln!(out, "no differences")?;

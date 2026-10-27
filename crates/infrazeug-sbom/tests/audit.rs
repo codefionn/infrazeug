@@ -234,6 +234,7 @@ fn pkg(name: &str, ver: &str, src: Option<(&str, &str)>) -> Component {
         arch: Some("amd64".into()),
         digest: None,
         properties,
+        children: Vec::new(),
     }
 }
 
@@ -259,6 +260,7 @@ fn fixture_sbom() -> Sbom {
                 arch: None,
                 digest: None,
                 properties: BTreeMap::new(),
+                children: Vec::new(),
             },
             Component {
                 kind: ComponentKind::ContainerImage,
@@ -268,6 +270,7 @@ fn fixture_sbom() -> Sbom {
                 arch: None,
                 digest: Some("sha256:abc".into()),
                 properties: BTreeMap::new(),
+                children: Vec::new(),
             },
         ],
     }

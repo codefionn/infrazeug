@@ -26,6 +26,7 @@ fn pkg(name: &str, ver: &str, src: &str) -> Component {
             (SOURCE_NAME.to_string(), src.to_string()),
             (SOURCE_VERSION.to_string(), ver.to_string()),
         ]),
+        children: Vec::new(),
     }
 }
 
@@ -59,6 +60,7 @@ fn setup() -> Env {
                 arch: None,
                 digest: None,
                 properties: BTreeMap::new(),
+                children: Vec::new(),
             },
         ],
     };

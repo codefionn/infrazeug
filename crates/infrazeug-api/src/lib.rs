@@ -87,11 +87,12 @@ pub use infrazeug_native::{
     builtin_registry, encode_input, EchoInput, EchoMethod, NativeResult, NativeStatus, NodeMethod,
     PingInput, PingMethod, NATIVE_ECHO, NATIVE_PING,
 };
+pub use infrazeug_sbom::probe::Extra as SbomExtra;
 pub use infrazeug_sbom::SbomFormat;
 pub use infrazeug_shell::{self, argv, EnvVarSource, FileSource, ShellOp, SyncDirOptions};
 pub use infrazeug_templates::{self, escape, template};
 pub use sbom_cli::{SbomCliError, SbomCommands};
-pub use sbom_hook::SbomConfig;
+pub use sbom_hook::{MachineSelector, SbomConfig};
 
 use infrazeug_core::exec::OpExecutor;
 use infrazeug_core::infra::{barrier_node, local_machine, remote_machine, shell_node};

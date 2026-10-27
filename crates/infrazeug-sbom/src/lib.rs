@@ -13,6 +13,7 @@
 //! - [`model`]: [`Sbom`], [`Component`], [`Distro`]
 //! - [`osrelease`], [`packages`], [`cluster`]: parsers for command output
 //! - [`purl`]: package URL construction
+//! - [`probe`]: extra components, built-in probes (k3s, rke2, helm, kubectl)
 //! - [`cyclonedx`]: writer (deterministic mode) and reader
 //! - [`spdx`]: SPDX 2.3 JSON writer
 //! - [`glob`], [`query`], [`diff`]: read-side tools for the CLI
@@ -33,6 +34,7 @@ pub mod model;
 pub mod osrelease;
 pub mod osv;
 pub mod packages;
+pub mod probe;
 pub mod purl;
 pub mod query;
 pub mod sarif;

@@ -73,6 +73,10 @@ pub enum ComponentKind {
     OsPackage,
     HelmChart,
     ContainerImage,
+    /// A binary or application found by a probe or declared as an extra
+    /// (k3s, helm, a runtime). CycloneDX type `application` plus a marker
+    /// property, since helm charts use the same type.
+    Application,
 }
 
 /// One entry of the bill of materials.
@@ -88,6 +92,36 @@ pub struct Component {
     pub digest: Option<String>,
     /// Extra facts (helm release and namespace, image namespaces, ...).
     pub properties: BTreeMap<String, String>,
+    /// Components contained in this one (software bundled in a binary, packages
+    /// found inside an image). Rendered as nested CycloneDX `components`.
+    pub children: Vec<Component>,
+}
+
+/// Property: OSV ecosystem (`Go`, `npm`, ...) used to audit the component.
+pub const PROP_OSV_ECOSYSTEM: &str = "infrazeug:osv:ecosystem";
+/// Property: package name in that OSV ecosystem.
+pub const PROP_OSV_NAME: &str = "infrazeug:osv:name";
+/// Property: CPE 2.3 string, for tools that match on CPE.
+pub const PROP_CPE: &str = "infrazeug:cpe";
+/// Property on a nested component: name of the component that ships it.
+pub const PROP_BUNDLED_IN: &str = "infrazeug:bundled-in";
+/// Property: the version string as the tool printed it, when `version` was
+/// normalised (leading `v` and `+build` metadata removed for OSV).
+pub const PROP_VERSION_RAW: &str = "infrazeug:version-raw";
+
+impl Component {
+    /// Components below this one, depth first, each with its direct parent.
+    pub fn descendants(&self) -> Vec<(&Component, &Component)> {
+        let mut out = Vec::new();
+        fn walk<'a>(p: &'a Component, out: &mut Vec<(&'a Component, &'a Component)>) {
+            for c in &p.children {
+                out.push((c, p));
+                walk(c, out);
+            }
+        }
+        walk(self, &mut out);
+        out
+    }
 }
 
 /// SBOM for one machine at one point in time.

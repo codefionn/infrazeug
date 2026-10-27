@@ -71,6 +71,7 @@ fn audit_fixture(severity: &str) -> (tempfile::TempDir, tempfile::TempDir) {
             arch: None,
             digest: None,
             properties: Default::default(),
+            children: Vec::new(),
         }],
     };
     infrazeug_sbom::Store::new(store_dir.path())

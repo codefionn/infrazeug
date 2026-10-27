@@ -1,0 +1,9 @@
+Client:
+  Version:  v1.7.17-k3s1
+  Revision: 
+  Go version: go1.22.5
+
+Server:
+  Version:  v1.7.17-k3s1
+  Revision: 
+  UUID: 5a7c8f6e-2a8c-4c25-9e5a-0f8a1c5d7b21

@@ -1,7 +1,9 @@
 //! SPDX 2.3 JSON writer. Same component order and deterministic mode as
 //! [`crate::cyclonedx::render`]; CycloneDX stays the canonical stored format.
 //!
-//! Every component becomes a package that the document DESCRIBES. In
+//! Every top-level component becomes a package that the document DESCRIBES.
+//! Nested components are packages too, with a CONTAINS relationship from
+//! their parent. In
 //! deterministic mode `creationInfo.created` is the Unix epoch, since SPDX
 //! requires the field. The document namespace is derived from the machine
 //! name and the sorted content, never from the timestamp.
@@ -9,7 +11,7 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::cyclonedx::sorted_components;
+use crate::cyclonedx::{ref_tree, RefNode};
 use crate::{Component, Distro, Sbom};
 
 const EPOCH: &str = "1970-01-01T00:00:00Z";
@@ -93,16 +95,38 @@ fn os_package(d: &Distro) -> Value {
     p
 }
 
+/// Packages in output order (parents before their children) plus the
+/// relationships: DESCRIBES for top-level packages, CONTAINS from a parent to
+/// each nested one.
+fn flatten(
+    nodes: &[RefNode<'_>],
+    parent: Option<&str>,
+    count: &mut usize,
+    packages: &mut Vec<Value>,
+    rels: &mut Vec<Value>,
+) {
+    for n in nodes {
+        let p = package(*count, n.component);
+        *count += 1;
+        let id = p["SPDXID"].as_str().expect("id").to_string();
+        let (from, kind) = match parent {
+            Some(p) => (p, "CONTAINS"),
+            None => ("SPDXRef-DOCUMENT", "DESCRIBES"),
+        };
+        rels.push(json!({
+            "spdxElementId": from,
+            "relationshipType": kind,
+            "relatedSpdxElement": id,
+        }));
+        packages.push(p);
+        flatten(&n.children, Some(&id), count, packages, rels);
+    }
+}
+
 /// Render SPDX 2.3 JSON (pretty, trailing newline).
 pub fn render(sbom: &Sbom, deterministic: bool) -> String {
-    let sorted = sorted_components(sbom);
-    let packages: Vec<Value> = sbom
-        .distro
-        .iter()
-        .map(os_package)
-        .chain(sorted.iter().enumerate().map(|(i, c)| package(i, c)))
-        .collect();
-    let relationships: Vec<Value> = packages
+    let mut packages: Vec<Value> = sbom.distro.iter().map(os_package).collect();
+    let mut relationships: Vec<Value> = packages
         .iter()
         .map(|p| {
             json!({
@@ -112,6 +136,9 @@ pub fn render(sbom: &Sbom, deterministic: bool) -> String {
             })
         })
         .collect();
+    // The number in an id counts components only, not the OS entry.
+    let tree = ref_tree(sbom);
+    flatten(&tree, None, &mut 0, &mut packages, &mut relationships);
     let mut h = Sha256::new();
     h.update(sbom.machine.as_bytes());
     h.update([0]);

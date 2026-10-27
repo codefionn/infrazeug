@@ -7,6 +7,11 @@
 //! and postcard wire types are unchanged. Every per-host failure is a warning;
 //! the apply result is never affected.
 //!
+//! After the cluster contents, built-in probes (k3s, rke2, helm, kubectl) and
+//! the extras from [`SbomConfig::sbom_extra`] run on the machines they match.
+//! A probe only runs if its program exists (`command -v`); a missing program
+//! is silent, a failing one is a warning and the component is left out.
+//!
 //! Per-machine opt-in/out lives on [`SbomConfig`] (by machine name), not on
 //! `Machine`, because `Machine` is serialized.
 //!
@@ -19,6 +24,7 @@ use infrazeug_core::infra::Infra;
 use infrazeug_core::machine::{Machine, MachineKind};
 use infrazeug_core::node::{NodeBody, NodeStatus};
 use infrazeug_core::RunReport;
+use infrazeug_sbom::probe::{self, Builtin, Extra};
 use infrazeug_sbom::{
     cluster, commands, cyclonedx, osrelease, packages, store, time, Component, Distro, Sbom,
     SbomFormat, Store,
@@ -42,7 +48,8 @@ const MACHINE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Scalars (`repo_dir`, `repo_format`, `keep`, `store_root`, `store_name`) take the first
 /// value that is set. `exclude` and `include_local` are unioned. `enabled` is
 /// switched off if either side disables it, so no layer can silently re-enable
-/// what another turned off.
+/// what another turned off. `extras` are unioned. `builtin_probes` is ANDed
+/// like `enabled`.
 #[derive(Clone, Debug)]
 pub struct SbomConfig {
     /// Master switch (builder side). `--no-sbom` and `INFRAZEUG_SBOM=0` also disable.
@@ -62,6 +69,53 @@ pub struct SbomConfig {
     pub store_name: Option<String>,
     /// Overrides the home store root (tests, custom locations).
     pub store_root: Option<PathBuf>,
+    /// Extra components for the machines a selector matches.
+    pub extras: Vec<(MachineSelector, Extra)>,
+    /// Run the built-in probes (k3s, rke2, helm, kubectl) on every eligible machine.
+    pub builtin_probes: bool,
+}
+
+/// Which machines an extra applies to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MachineSelector {
+    /// Every machine.
+    All,
+    /// The machine with this name.
+    Name(String),
+    /// Machines in the group with this name. A name no group has matches nothing.
+    Group(String),
+    /// Machines with this tag: `key` matches the key, `key=value` both.
+    Tag(String),
+}
+
+impl MachineSelector {
+    pub fn name(name: impl Into<String>) -> Self {
+        Self::Name(name.into())
+    }
+
+    pub fn group(name: impl Into<String>) -> Self {
+        Self::Group(name.into())
+    }
+
+    pub fn tag(tag: impl Into<String>) -> Self {
+        Self::Tag(tag.into())
+    }
+
+    /// True when `m` is selected. Groups are looked up by name in `infra`.
+    pub fn matches(&self, infra: &Infra, m: &Machine) -> bool {
+        match self {
+            Self::All => true,
+            Self::Name(n) => &m.name == n,
+            Self::Group(g) => infra
+                .groups
+                .iter()
+                .any(|grp| &grp.name == g && m.groups.contains(&grp.id)),
+            Self::Tag(t) => match t.split_once('=') {
+                Some((k, v)) => m.tags.iter().any(|x| x.key == k && x.value == v),
+                None => m.tags.iter().any(|x| &x.key == t),
+            },
+        }
+    }
 }
 
 impl Default for SbomConfig {
@@ -75,6 +129,8 @@ impl Default for SbomConfig {
             keep: None,
             store_name: None,
             store_root: None,
+            extras: Vec::new(),
+            builtin_probes: true,
         }
     }
 }
@@ -116,10 +172,31 @@ impl SbomConfig {
         self
     }
 
+    /// Add a component to the SBOM of every machine `selector` matches: a
+    /// fixed one ([`Extra::fixed`]) or one found by a read-only command
+    /// ([`Extra::probe`]).
+    pub fn sbom_extra(mut self, selector: MachineSelector, extra: Extra) -> Self {
+        self.extras.push((selector, extra));
+        self
+    }
+
+    /// Turn the built-in probes (k3s with its bundled Kubernetes and
+    /// containerd, rke2, helm, kubectl) on or off. They are on by default.
+    pub fn builtin_probes(mut self, on: bool) -> Self {
+        self.builtin_probes = on;
+        self
+    }
+
     /// Combine `self` (the higher-precedence layer, normally the bundle) with
     /// `lower` (normally `RunConfig`). See the type docs for the rule.
     pub fn merge(mut self, lower: &SbomConfig) -> SbomConfig {
         self.enabled &= lower.enabled;
+        self.builtin_probes &= lower.builtin_probes;
+        for e in &lower.extras {
+            if !self.extras.contains(e) {
+                self.extras.push(e.clone());
+            }
+        }
         for n in &lower.include_local {
             if !self.include_local.contains(n) {
                 self.include_local.push(n.clone());
@@ -256,7 +333,7 @@ pub async fn run_hook_warnings_to(
         .iter()
         .filter(|m| touched.contains(&m.id) && cfg.eligible(m))
         .map(|m| async move {
-            let fut = collect_machine(infra, report, executor, m);
+            let fut = collect_machine(infra, report, executor, m, cfg);
             match tokio::time::timeout(MACHINE_TIMEOUT, fut).await {
                 Ok(r) => (m, r),
                 Err(_) => (m, (Err("collection timed out".to_string()), Vec::new())),
@@ -314,14 +391,127 @@ async fn run_text(
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Outcome of one guarded probe command.
+enum ProbeRun {
+    Output(String),
+    /// The program is not installed: nothing to report.
+    Missing,
+    Failed(String),
+}
+
+async fn run_probe(
+    exec: &dyn OpExecutor,
+    id: MachineId,
+    prefix: &[String],
+    argv: &[String],
+) -> ProbeRun {
+    let mut full = prefix.to_vec();
+    full.extend(commands::if_installed(argv));
+    match exec.execute(id, &ShellOp::run(full)).await {
+        Err(e) => ProbeRun::Failed(e.to_string()),
+        Ok(out) if out.exit_code == commands::NOT_INSTALLED => ProbeRun::Missing,
+        Ok(out) if out.exit_code != 0 => ProbeRun::Failed(format!(
+            "exit {}: {}",
+            out.exit_code,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Ok(out) => ProbeRun::Output(String::from_utf8_lossy(&out.stdout).into_owned()),
+    }
+}
+
+/// Launch wrappers (`sudo`, `env ...`) that a `k3s kubectl` node used, so
+/// `k3s ctr` can reach the containerd socket the same way.
+fn k3s_wrapper(ctxs: &[KubeCtx]) -> Vec<String> {
+    ctxs.iter()
+        .find_map(|c| match c {
+            KubeCtx::Kubectl(p) => p.iter().position(|t| t == "k3s").map(|i| p[..i].to_vec()),
+            KubeCtx::Helm(_) => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Built-in probes and extras. Failures become warnings in `soft`.
+async fn collect_apps(
+    exec: &dyn OpExecutor,
+    id: MachineId,
+    builtin: bool,
+    extras: &[&Extra],
+    k3s_prefix: &[String],
+    soft: &mut Vec<String>,
+) -> Vec<Component> {
+    let mut found = Vec::new();
+    if builtin {
+        for b in Builtin::ALL {
+            let name = b.program();
+            let out = match run_probe(exec, id, &[], &b.argv()).await {
+                ProbeRun::Output(o) => o,
+                ProbeRun::Missing => continue,
+                ProbeRun::Failed(e) => {
+                    soft.push(format!("probe {name} failed: {e}"));
+                    continue;
+                }
+            };
+            let ctr = if b == Builtin::K3s {
+                match run_probe(exec, id, k3s_prefix, &commands::k3s_ctr_version()).await {
+                    ProbeRun::Output(o) if probe::parse_ctr_version(&o).is_ok() => Some(o),
+                    ProbeRun::Output(_) => {
+                        soft.push("probe k3s ctr: no version in output".into());
+                        None
+                    }
+                    ProbeRun::Missing => None,
+                    ProbeRun::Failed(e) => {
+                        soft.push(format!("probe k3s ctr failed: {e}"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let parsed = match b {
+                Builtin::K3s => probe::parse_k3s(&out, ctr.as_deref()),
+                _ => b.parse(&out),
+            };
+            match parsed {
+                Ok(c) => found.push(c),
+                Err(e) => soft.push(format!("probe {name} failed: {e}")),
+            }
+        }
+    }
+    for extra in extras {
+        match extra {
+            Extra::Static(s) => found.push(probe::static_component(s)),
+            Extra::Probe(p) => {
+                if p.argv.is_empty() {
+                    soft.push(format!("probe {} failed: empty argv", p.name));
+                    continue;
+                }
+                if let Err(e) = probe::validate_probe(p) {
+                    soft.push(e.to_string());
+                    continue;
+                }
+                match run_probe(exec, id, &[], &p.argv).await {
+                    ProbeRun::Missing => {}
+                    ProbeRun::Failed(e) => soft.push(format!("probe {} failed: {e}", p.name)),
+                    ProbeRun::Output(o) => match probe::probe_component(p, &o) {
+                        Ok(c) => found.push(c),
+                        Err(e) => soft.push(format!("probe {} failed: {e}", p.name)),
+                    },
+                }
+            }
+        }
+    }
+    found
+}
+
 async fn collect_machine(
     infra: &Infra,
     report: &RunReport,
     exec: &dyn OpExecutor,
     m: &Machine,
+    cfg: &SbomConfig,
 ) -> (Result<Sbom, String>, Vec<String>) {
     let mut soft: Vec<String> = Vec::new();
-    let r = collect_inner(infra, report, exec, m, &mut soft).await;
+    let r = collect_inner(infra, report, exec, m, cfg, &mut soft).await;
     (r, soft)
 }
 
@@ -330,6 +520,7 @@ async fn collect_inner(
     report: &RunReport,
     exec: &dyn OpExecutor,
     m: &Machine,
+    cfg: &SbomConfig,
     soft: &mut Vec<String>,
 ) -> Result<Sbom, String> {
     let mut components: Vec<Component> = Vec::new();
@@ -357,7 +548,9 @@ async fn collect_inner(
     }
 
     let mut cluster_ok = false;
-    for ctx in kube_contexts(infra, report, m.id) {
+    let ctxs = kube_contexts(infra, report, m.id);
+    let wrap = k3s_wrapper(&ctxs);
+    for ctx in ctxs {
         let (what, argv) = match &ctx {
             KubeCtx::Helm(p) => ("helm list", commands::helm_list(p)),
             KubeCtx::Kubectl(p) => ("kubectl get pods", commands::kubectl_pods(p)),
@@ -380,6 +573,19 @@ async fn collect_inner(
                 }
             }
             Err(e) => soft.push(format!("{what} failed: {e}")),
+        }
+    }
+
+    let extras: Vec<&Extra> = cfg
+        .extras
+        .iter()
+        .filter(|(sel, _)| sel.matches(infra, m))
+        .map(|(_, e)| e)
+        .collect();
+    let found = collect_apps(exec, m.id, cfg.builtin_probes, &extras, &wrap, soft).await;
+    for c in found {
+        if !components.contains(&c) {
+            components.push(c);
         }
     }
 

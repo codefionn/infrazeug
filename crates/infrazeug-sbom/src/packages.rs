@@ -28,6 +28,7 @@ fn package(
         arch: arch.map(str::to_string),
         digest: None,
         properties: BTreeMap::new(),
+        children: Vec::new(),
     }
 }
 

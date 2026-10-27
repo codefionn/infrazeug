@@ -1,6 +1,12 @@
 //! Difference between two SBOMs of one machine.
 //!
-//! Components are keyed by (kind, name, arch, discriminator). The
+//! Components are keyed by (parent, kind, name, arch, discriminator), where
+//! the parent is the chain of containing components (empty at top level), so
+//! a package inside an image is compared with the same package in the same
+//! image only. Nested components are reported on their own with the parent's
+//! name.
+//!
+//! The key's last part is a discriminator. The
 //! discriminator is `release/namespace` for helm charts, so two releases of
 //! one chart stay apart, and empty otherwise. A key is "changed" when the
 //! version or the digest differs. If a snapshot holds several components
@@ -8,21 +14,42 @@
 //! added or removed.
 
 use std::collections::BTreeMap;
+use std::ops::Deref;
 
 use crate::{Component, ComponentKind, Sbom};
 
-type Key = (ComponentKind, String, Option<String>, String);
+/// (parent path, kind, name, arch, discriminator). The parent path is empty
+/// for top-level components and joins the keys of the ancestors otherwise, so
+/// the same package inside two images stays apart.
+type Key = (String, ComponentKind, String, Option<String>, String);
+
+/// A component with the name of the component that contains it, if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    /// Name of the direct parent (an image, k3s, ...); `None` at top level.
+    pub parent: Option<String>,
+    /// The component itself, without its children (they are items of their own).
+    pub component: Component,
+}
+
+impl Deref for Item {
+    type Target = Component;
+    fn deref(&self) -> &Component {
+        &self.component
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
+    pub parent: Option<String>,
     pub before: Component,
     pub after: Component,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diff {
-    pub added: Vec<Component>,
-    pub removed: Vec<Component>,
+    pub added: Vec<Item>,
+    pub removed: Vec<Item>,
     pub changed: Vec<Change>,
 }
 
@@ -32,8 +59,12 @@ impl Diff {
     }
 }
 
-fn key(c: &Component) -> Key {
-    let disc = if c.kind == ComponentKind::HelmChart {
+fn key_part(c: &Component) -> String {
+    format!("{:?}/{}/{}", c.kind, c.name, disc(c))
+}
+
+fn disc(c: &Component) -> String {
+    if c.kind == ComponentKind::HelmChart {
         let p = |k: &str| c.properties.get(k).map(String::as_str).unwrap_or("");
         format!(
             "{}/{}",
@@ -42,19 +73,52 @@ fn key(c: &Component) -> Key {
         )
     } else {
         String::new()
-    };
-    (c.kind, c.name.clone(), c.arch.clone(), disc)
+    }
 }
 
-fn group(s: &Sbom) -> BTreeMap<Key, Vec<&Component>> {
-    let mut m: BTreeMap<Key, Vec<&Component>> = BTreeMap::new();
-    for c in &s.components {
-        m.entry(key(c)).or_default().push(c);
+struct Entry<'a> {
+    parent: Option<&'a Component>,
+    c: &'a Component,
+}
+
+fn collect<'a>(
+    list: &'a [Component],
+    parent: Option<&'a Component>,
+    path: &str,
+    m: &mut BTreeMap<Key, Vec<Entry<'a>>>,
+) {
+    for c in list {
+        let key = (
+            path.to_string(),
+            c.kind,
+            c.name.clone(),
+            c.arch.clone(),
+            disc(c),
+        );
+        m.entry(key).or_default().push(Entry { parent, c });
+        let sub = format!("{path}>{}", key_part(c));
+        collect(&c.children, Some(c), &sub, m);
     }
+}
+
+fn group(s: &Sbom) -> BTreeMap<Key, Vec<Entry<'_>>> {
+    let mut m = BTreeMap::new();
+    collect(&s.components, None, "", &mut m);
     for v in m.values_mut() {
-        v.sort_by(|a, b| (&a.version, &a.digest, &a.purl).cmp(&(&b.version, &b.digest, &b.purl)));
+        v.sort_by(|a, b| {
+            (&a.c.version, &a.c.digest, &a.c.purl).cmp(&(&b.c.version, &b.c.digest, &b.c.purl))
+        });
     }
     m
+}
+
+fn item(e: &Entry<'_>) -> Item {
+    let mut component = e.c.clone();
+    component.children.clear();
+    Item {
+        parent: e.parent.map(|p| p.name.clone()),
+        component,
+    }
 }
 
 /// Compare `a` (older) with `b` (newer). Output is sorted by key.
@@ -66,21 +130,22 @@ pub fn diff(a: &Sbom, b: &Sbom) -> Diff {
         for (i, old) in olds.iter().enumerate() {
             match news.get(i) {
                 Some(new) => {
-                    if old.version != new.version || old.digest != new.digest {
+                    if old.c.version != new.c.version || old.c.digest != new.c.digest {
+                        let (o, n) = (item(old), item(new));
                         d.changed.push(Change {
-                            before: (*old).clone(),
-                            after: (*new).clone(),
+                            parent: n.parent,
+                            before: o.component,
+                            after: n.component,
                         });
                     }
                 }
-                None => d.removed.push((*old).clone()),
+                None => d.removed.push(item(old)),
             }
         }
     }
     for (k, news) in &gb {
         let n_old = ga.get(k).map_or(0, Vec::len);
-        d.added
-            .extend(news.iter().skip(n_old).map(|c| (*c).clone()));
+        d.added.extend(news.iter().skip(n_old).map(item));
     }
     d
 }
@@ -98,6 +163,7 @@ mod tests {
             arch: Some("amd64".into()),
             digest: None,
             properties: BTreeMap::new(),
+            children: Vec::new(),
         }
     }
 
@@ -173,5 +239,34 @@ mod tests {
         x.arch = Some("i386".into());
         let d = diff(&sbom(vec![x]), &sbom(vec![y]));
         assert_eq!((d.added.len(), d.removed.len(), d.changed.len()), (1, 1, 0));
+    }
+
+    #[test]
+    fn nested_components_are_keyed_by_parent() {
+        let app = ComponentKind::Application;
+        let mk = |parent: &str, child_ver: &str| {
+            let mut p = c(app, parent, "1");
+            p.arch = None;
+            let mut k = c(app, "containerd", child_ver);
+            k.arch = None;
+            p.children.push(k);
+            p
+        };
+        let a = sbom(vec![mk("k3s", "1.7.1"), mk("rke2", "1.7.1")]);
+        let b = sbom(vec![mk("k3s", "1.7.2"), mk("rke2", "1.7.1")]);
+        let d = diff(&a, &b);
+        assert_eq!(d.changed.len(), 1);
+        assert_eq!(d.changed[0].parent.as_deref(), Some("k3s"));
+        assert_eq!(d.changed[0].after.version.as_deref(), Some("1.7.2"));
+        assert!(d.added.is_empty() && d.removed.is_empty());
+        // A child that moves to another parent is removed there and added here.
+        let moved = sbom(vec![mk("k3s", "1.7.1")]);
+        let d = diff(&a, &moved);
+        assert_eq!(d.removed.len(), 2);
+        assert!(d.removed.iter().all(|i| !i.component.name.is_empty()));
+        assert!(d
+            .removed
+            .iter()
+            .any(|i| i.parent.as_deref() == Some("rke2")));
     }
 }

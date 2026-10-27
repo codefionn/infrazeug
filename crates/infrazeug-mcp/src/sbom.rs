@@ -66,8 +66,9 @@ fn kind_of(s: &str) -> Result<ComponentKind, SbomToolError> {
         "os" => Ok(ComponentKind::OsPackage),
         "helm" => Ok(ComponentKind::HelmChart),
         "image" => Ok(ComponentKind::ContainerImage),
+        "app" => Ok(ComponentKind::Application),
         _ => Err(SbomToolError::Invalid(format!(
-            "unknown type `{s}` (use os, helm or image)"
+            "unknown type `{s}` (use os, helm, image or app)"
         ))),
     }
 }
@@ -77,11 +78,12 @@ fn kind_name(k: ComponentKind) -> &'static str {
         ComponentKind::OsPackage => "os",
         ComponentKind::HelmChart => "helm",
         ComponentKind::ContainerImage => "image",
+        ComponentKind::Application => "app",
     }
 }
 
 fn component_json(c: &Component) -> Value {
-    json!({
+    let mut v = json!({
         "type": kind_name(c.kind),
         "name": c.name,
         "version": c.version,
@@ -89,7 +91,11 @@ fn component_json(c: &Component) -> Value {
         "arch": c.arch,
         "digest": c.digest,
         "properties": c.properties,
-    })
+    });
+    if !c.children.is_empty() {
+        v["children"] = Value::Array(c.children.iter().map(component_json).collect());
+    }
+    v
 }
 
 /// Search the latest snapshot of each machine.
@@ -101,6 +107,7 @@ pub fn query_json(store: &Store, input: SbomQueryInput) -> Result<Value, SbomToo
             "machine": h.machine,
             "snapshot": h.timestamp,
             "component": component_json(&h.component),
+            "via": h.parent.as_ref().map(|p| p.name.clone()),
         })).collect::<Vec<_>>(),
     }))
 }
@@ -141,10 +148,7 @@ pub fn audit_json(
         let sbom = cyclonedx::parse(&store.load(&snap)?)?;
         picked.push((snap, sbom));
     }
-    let queries: Vec<_> = picked
-        .iter()
-        .flat_map(|(_, s)| audit::queries(s))
-        .collect();
+    let queries: Vec<_> = picked.iter().flat_map(|(_, s)| audit::queries(s)).collect();
     // base_url None: cache only, TTL ignored, no HTTP client is built.
     let (answers, _warnings) = osv::resolve_blocking(&queries, None, cache, now)?;
     let reports: Vec<_> = picked
@@ -180,7 +184,9 @@ pub fn resources(store: &Store) -> Vec<Resource> {
         .map(|m| {
             RawResource::new(latest_uri(&m), format!("sbom-{m}"))
                 .with_title(format!("Latest SBOM of {m}"))
-                .with_description("CycloneDX 1.6 JSON of the newest snapshot (packages, helm charts, images)")
+                .with_description(
+                    "CycloneDX 1.6 JSON of the newest snapshot (packages, helm charts, images)",
+                )
                 .with_mime_type("application/json")
                 .no_annotation()
         })
@@ -194,7 +200,9 @@ pub fn read_latest(store: &Store, uri: &str) -> Result<ResourceContents, SbomToo
         .and_then(|r| r.strip_suffix("/latest"))
         .filter(|m| !m.is_empty() && !m.contains('/'))
         .ok_or_else(|| {
-            SbomToolError::Invalid(format!("bad SBOM URI `{uri}` (use sbom://<machine>/latest)"))
+            SbomToolError::Invalid(format!(
+                "bad SBOM URI `{uri}` (use sbom://<machine>/latest)"
+            ))
         })?;
     let body = store
         .load_latest(machine)?

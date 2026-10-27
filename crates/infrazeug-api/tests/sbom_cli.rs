@@ -17,6 +17,7 @@ fn pkg(name: &str, ver: &str) -> Component {
         arch: Some("amd64".into()),
         digest: None,
         properties: BTreeMap::new(),
+        children: Vec::new(),
     }
 }
 
@@ -35,6 +36,7 @@ fn chart(name: &str, ver: &str) -> Component {
                 "default".to_string(),
             ),
         ]),
+        children: Vec::new(),
     }
 }
 
@@ -303,4 +305,90 @@ async fn run_dispatches_sbom_without_building_infra() {
     )
     .await
     .expect("sbom query via run()");
+}
+
+fn k3s(containerd: &str) -> Component {
+    let mut child = pkg("containerd", containerd);
+    child.kind = ComponentKind::Application;
+    child.arch = None;
+    child
+        .properties
+        .insert("infrazeug:bundled-in".to_string(), "k3s".to_string());
+    let mut parent = pkg("k3s", "1.30.4");
+    parent.kind = ComponentKind::Application;
+    parent.arch = None;
+    parent.children.push(child);
+    parent
+}
+
+fn nested_fixture() -> (tempfile::TempDir, Store) {
+    let d = tempfile::tempdir().unwrap();
+    let st = Store::new(d.path());
+    seed(
+        &st,
+        "n1",
+        1_700_000_000,
+        vec![k3s("1.7.1"), pkg("openssl", "3")],
+    );
+    seed(
+        &st,
+        "n1",
+        1_800_000_000,
+        vec![k3s("1.7.2"), pkg("openssl", "3")],
+    );
+    (d, st)
+}
+
+#[test]
+fn nested_query_show_and_diff() {
+    let (_d, st) = nested_fixture();
+
+    // query finds the nested component and names its parent
+    let t = out(&st, &["query", "containerd"]);
+    assert!(t.lines().next().unwrap().ends_with("VIA"), "{t}");
+    assert!(t.contains("1.7.2") && t.trim_end().ends_with("k3s"), "{t}");
+    let v: serde_json::Value =
+        serde_json::from_str(&out(&st, &["query", "containerd", "--format", "json"])).unwrap();
+    assert_eq!(v[0]["via"], "k3s");
+    assert_eq!(v[0]["type"], "app");
+    // without nested hits there is no VIA column
+    assert!(!out(&st, &["query", "openssl"]).contains("VIA"));
+    assert_eq!(
+        out(&st, &["query", "containerd", "--type", "app"])
+            .lines()
+            .count(),
+        2
+    );
+    assert_eq!(
+        out(&st, &["query", "containerd", "--type", "os"])
+            .lines()
+            .count(),
+        1
+    );
+
+    // show indents children under the parent
+    let t = out(&st, &["show", "n1"]);
+    let lines: Vec<&str> = t.lines().collect();
+    let k = lines.iter().position(|l| l.contains(" k3s ")).unwrap();
+    assert!(lines[k + 1].contains("  containerd"), "{t}");
+    let j: serde_json::Value =
+        serde_json::from_str(&out(&st, &["show", "n1", "--format", "json"])).unwrap();
+    let top = j
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "k3s")
+        .unwrap();
+    assert_eq!(top["children"][0]["name"], "containerd");
+
+    // diff reports the nested change with its parent
+    let t = out(&st, &["diff", "n1"]);
+    assert!(
+        t.contains("containerd (in k3s)") && t.contains("1.7.1 -> 1.7.2"),
+        "{t}"
+    );
+    assert!(t.contains("0 added, 0 removed, 1 changed"), "{t}");
+    let v: serde_json::Value =
+        serde_json::from_str(&out(&st, &["diff", "n1", "--format", "json"])).unwrap();
+    assert_eq!(v["changed"][0]["via"], "k3s");
 }

@@ -157,6 +157,24 @@ impl RunConfig {
         self
     }
 
+    /// Add a component to the SBOM of every machine `selector` matches
+    /// (machine name, group or tag). Static or found by a read-only probe;
+    /// see [`SbomConfig::sbom_extra`].
+    pub fn sbom_extra(
+        mut self,
+        selector: crate::sbom_hook::MachineSelector,
+        extra: infrazeug_sbom::probe::Extra,
+    ) -> Self {
+        self.sbom = self.sbom.sbom_extra(selector, extra);
+        self
+    }
+
+    /// Turn the built-in probes (k3s, rke2, helm, kubectl) on or off.
+    pub fn sbom_builtin_probes(mut self, on: bool) -> Self {
+        self.sbom = self.sbom.builtin_probes(on);
+        self
+    }
+
     /// Turn the post-apply SBOM off for this binary.
     pub fn no_sbom(mut self) -> Self {
         self.sbom = self.sbom.disabled();

@@ -1,0 +1,14 @@
+{
+  "clientVersion": {
+    "major": "1",
+    "minor": "30",
+    "gitVersion": "v1.30.4",
+    "gitCommit": "a51b3b711856c9037d1b0b3a6ea0cb6d2d6eb0b4",
+    "gitTreeState": "clean",
+    "buildDate": "2024-08-14T19:02:46Z",
+    "goVersion": "go1.22.5",
+    "compiler": "gc",
+    "platform": "linux/amd64"
+  },
+  "kustomizeVersion": "v5.0.4-0.20230601165947-6ce0bf390ce3"
+}

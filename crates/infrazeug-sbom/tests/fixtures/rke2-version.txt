@@ -1,0 +1,2 @@
+rke2 version v1.30.4+rke2r1 (a1b2c3d4)
+go version go1.22.5 X:boringcrypto

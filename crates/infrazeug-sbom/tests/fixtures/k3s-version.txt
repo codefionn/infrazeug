@@ -1,0 +1,2 @@
+k3s version v1.30.4+k3s1 (98262b5d)
+go version go1.22.5

@@ -62,6 +62,7 @@ pub fn parse_helm_list(json: &str) -> Result<Vec<Component>> {
                 arch: None,
                 digest: None,
                 properties,
+                children: Vec::new(),
             }
         })
         .collect())
@@ -268,6 +269,7 @@ fn image_component(image: &str, digest: Option<String>, namespaces: BTreeSet<Str
             "infrazeug:namespaces".to_string(),
             namespaces.into_iter().collect::<Vec<_>>().join(","),
         )]),
+        children: Vec::new(),
     }
 }
 

@@ -1,0 +1,271 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:8beb6de2-9119-5f10-adea-12d243905dc8",
+  "version": 1,
+  "metadata": {
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "infrazeug-sbom"
+        }
+      ]
+    },
+    "component": {
+      "type": "device",
+      "bom-ref": "machine:node-1",
+      "name": "node-1"
+    }
+  },
+  "components": [
+    {
+      "type": "operating-system",
+      "bom-ref": "os:debian-12",
+      "name": "debian",
+      "version": "12",
+      "properties": [
+        {
+          "name": "infrazeug:pretty-name",
+          "value": "Debian GNU/Linux 12 (bookworm)"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:deb/debian/bash@5.2.15-2%2Bb2?arch=amd64&distro=debian-12",
+      "name": "bash",
+      "version": "5.2.15-2+b2",
+      "purl": "pkg:deb/debian/bash@5.2.15-2%2Bb2?arch=amd64&distro=debian-12",
+      "properties": [
+        {
+          "name": "infrazeug:arch",
+          "value": "amd64"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:deb/debian/libc6@2.36-9%2Bdeb12u4?arch=amd64&distro=debian-12",
+      "name": "libc6",
+      "version": "2.36-9+deb12u4",
+      "purl": "pkg:deb/debian/libc6@2.36-9%2Bdeb12u4?arch=amd64&distro=debian-12",
+      "properties": [
+        {
+          "name": "infrazeug:arch",
+          "value": "amd64"
+        },
+        {
+          "name": "infrazeug:source-name",
+          "value": "glibc"
+        },
+        {
+          "name": "infrazeug:source-version",
+          "value": "2.36-9+deb12u4"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:deb/debian/openssl@3.0.11-1?arch=amd64&distro=debian-12",
+      "name": "openssl",
+      "version": "3.0.11-1",
+      "purl": "pkg:deb/debian/openssl@3.0.11-1?arch=amd64&distro=debian-12",
+      "properties": [
+        {
+          "name": "infrazeug:arch",
+          "value": "amd64"
+        },
+        {
+          "name": "infrazeug:source-name",
+          "value": "openssl"
+        },
+        {
+          "name": "infrazeug:source-version",
+          "value": "3.0.11-1"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:deb/debian/tzdata@2%3A2024a-0%2Bdeb12u1?arch=all&distro=debian-12",
+      "name": "tzdata",
+      "version": "2:2024a-0+deb12u1",
+      "purl": "pkg:deb/debian/tzdata@2%3A2024a-0%2Bdeb12u1?arch=all&distro=debian-12",
+      "properties": [
+        {
+          "name": "infrazeug:arch",
+          "value": "all"
+        },
+        {
+          "name": "infrazeug:source-name",
+          "value": "tzdata"
+        },
+        {
+          "name": "infrazeug:source-version",
+          "value": "2024a-0+deb12u1"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "helm:monitoring/prom",
+      "name": "kube-prometheus-stack",
+      "version": "58.2.1",
+      "purl": "pkg:helm/kube-prometheus-stack/kube-prometheus-stack@58.2.1",
+      "properties": [
+        {
+          "name": "infrazeug:helm:namespace",
+          "value": "monitoring"
+        },
+        {
+          "name": "infrazeug:helm:release",
+          "value": "prom"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "helm:default/web",
+      "name": "nginx",
+      "version": "15.1.0",
+      "purl": "pkg:helm/nginx/nginx@15.1.0",
+      "properties": [
+        {
+          "name": "infrazeug:helm:app-version",
+          "value": "1.25.1"
+        },
+        {
+          "name": "infrazeug:helm:namespace",
+          "value": "default"
+        },
+        {
+          "name": "infrazeug:helm:release",
+          "value": "web"
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "pkg:github/k3s-io/k3s@v1.30.4%2Bk3s1",
+      "name": "k3s",
+      "version": "1.30.4",
+      "purl": "pkg:github/k3s-io/k3s@v1.30.4%2Bk3s1",
+      "properties": [
+        {
+          "name": "infrazeug:kind",
+          "value": "application"
+        },
+        {
+          "name": "infrazeug:osv:ecosystem",
+          "value": "Go"
+        },
+        {
+          "name": "infrazeug:osv:name",
+          "value": "github.com/k3s-io/k3s"
+        },
+        {
+          "name": "infrazeug:version-raw",
+          "value": "v1.30.4+k3s1"
+        }
+      ],
+      "components": [
+        {
+          "type": "application",
+          "bom-ref": "pkg:github/k3s-io/k3s@v1.30.4%2Bk3s1>pkg:github/containerd/containerd@v1.7.17-k3s1",
+          "name": "containerd",
+          "version": "1.7.17-k3s1",
+          "purl": "pkg:github/containerd/containerd@v1.7.17-k3s1",
+          "properties": [
+            {
+              "name": "infrazeug:kind",
+              "value": "application"
+            },
+            {
+              "name": "infrazeug:bundled-in",
+              "value": "k3s"
+            },
+            {
+              "name": "infrazeug:cpe",
+              "value": "cpe:2.3:a:linuxfoundation:containerd:1.7.17-k3s1:*:*:*:*:*:*:*"
+            },
+            {
+              "name": "infrazeug:osv:ecosystem",
+              "value": "Go"
+            },
+            {
+              "name": "infrazeug:osv:name",
+              "value": "github.com/containerd/containerd"
+            },
+            {
+              "name": "infrazeug:version-raw",
+              "value": "v1.7.17-k3s1"
+            }
+          ]
+        },
+        {
+          "type": "application",
+          "bom-ref": "pkg:github/k3s-io/k3s@v1.30.4%2Bk3s1>pkg:github/kubernetes/kubernetes@v1.30.4",
+          "name": "kubernetes",
+          "version": "1.30.4",
+          "purl": "pkg:github/kubernetes/kubernetes@v1.30.4",
+          "properties": [
+            {
+              "name": "infrazeug:kind",
+              "value": "application"
+            },
+            {
+              "name": "infrazeug:bundled-in",
+              "value": "k3s"
+            },
+            {
+              "name": "infrazeug:cpe",
+              "value": "cpe:2.3:a:kubernetes:kubernetes:1.30.4:*:*:*:*:*:*:*"
+            },
+            {
+              "name": "infrazeug:osv:ecosystem",
+              "value": "Go"
+            },
+            {
+              "name": "infrazeug:osv:name",
+              "value": "k8s.io/kubernetes"
+            },
+            {
+              "name": "infrazeug:version-raw",
+              "value": "v1.30.4"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "application",
+      "bom-ref": "pkg:github/kubernetes/kubernetes@v1.30.4",
+      "name": "kubectl",
+      "version": "1.30.4",
+      "purl": "pkg:github/kubernetes/kubernetes@v1.30.4",
+      "properties": [
+        {
+          "name": "infrazeug:kind",
+          "value": "application"
+        },
+        {
+          "name": "infrazeug:cpe",
+          "value": "cpe:2.3:a:kubernetes:kubectl:1.30.4:*:*:*:*:*:*:*"
+        },
+        {
+          "name": "infrazeug:osv:ecosystem",
+          "value": "Go"
+        },
+        {
+          "name": "infrazeug:osv:name",
+          "value": "k8s.io/kubernetes"
+        },
+        {
+          "name": "infrazeug:version-raw",
+          "value": "v1.30.4"
+        }
+      ]
+    }
+  ]
+}

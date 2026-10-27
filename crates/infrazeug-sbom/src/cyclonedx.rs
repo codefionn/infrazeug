@@ -16,6 +16,10 @@ use crate::{Error, Result};
 const ARCH: &str = "infrazeug:arch";
 const PRETTY: &str = "infrazeug:pretty-name";
 const ID_LIKE: &str = "infrazeug:id-like";
+/// Marks an `application` component as [`ComponentKind::Application`]; without
+/// it the type means a helm chart, as in older snapshots.
+const KIND: &str = "infrazeug:kind";
+const KIND_APPLICATION: &str = "application";
 
 #[derive(Serialize, Deserialize)]
 struct Bom {
@@ -60,6 +64,8 @@ struct Comp {
     hashes: Vec<Hash>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     properties: Vec<Prop>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    components: Vec<Comp>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,6 +85,7 @@ fn type_of(k: ComponentKind) -> &'static str {
         ComponentKind::OsPackage => "library",
         ComponentKind::HelmChart => "application",
         ComponentKind::ContainerImage => "container",
+        ComponentKind::Application => "application",
     }
 }
 
@@ -118,6 +125,7 @@ fn ref_base(c: &Component) -> String {
                 .get("infrazeug:helm:release")
                 .map_or(c.name.as_str(), String::as_str),
         ),
+        ComponentKind::Application if c.purl.is_empty() => format!("app:{}", c.name),
         _ => c.purl.clone(),
     }
 }
@@ -144,12 +152,12 @@ fn os_comp(d: &Distro) -> Comp {
         purl: None,
         hashes: Vec::new(),
         properties,
+        components: Vec::new(),
     }
 }
 
-/// Components in the canonical output order shared by all renderers.
-pub(crate) fn sorted_components(sbom: &Sbom) -> Vec<&Component> {
-    let mut sorted: Vec<&Component> = sbom.components.iter().collect();
+fn sort_components(list: &[Component]) -> Vec<&Component> {
+    let mut sorted: Vec<&Component> = list.iter().collect();
     sorted.sort_by(|a, b| {
         (
             a.kind,
@@ -158,6 +166,7 @@ pub(crate) fn sorted_components(sbom: &Sbom) -> Vec<&Component> {
             &a.purl,
             &a.digest,
             &a.properties,
+            a.children.len(),
         )
             .cmp(&(
                 b.kind,
@@ -166,52 +175,102 @@ pub(crate) fn sorted_components(sbom: &Sbom) -> Vec<&Component> {
                 &b.purl,
                 &b.digest,
                 &b.properties,
+                b.children.len(),
             ))
     });
     sorted
 }
 
-/// Each component with the `bom-ref` [`render`] gives it, in output order.
-/// Duplicates of one base get a `#n` suffix. Other documents (VEX) use this to
-/// point at the same components.
-pub fn component_refs(sbom: &Sbom) -> Vec<(&Component, String)> {
-    let mut used: HashMap<String, u32> = HashMap::new();
-    sorted_components(sbom)
+/// A component with its `bom-ref` and its nested components, in output order.
+pub(crate) struct RefNode<'a> {
+    pub component: &'a Component,
+    pub bom_ref: String,
+    pub children: Vec<RefNode<'a>>,
+}
+
+fn ref_nodes<'a>(
+    list: &'a [Component],
+    parent: Option<&str>,
+    used: &mut HashMap<String, u32>,
+) -> Vec<RefNode<'a>> {
+    sort_components(list)
         .into_iter()
         .map(|c| {
-            let base = ref_base(c);
+            let base = match parent {
+                Some(p) => format!("{p}>{}", ref_base(c)),
+                None => ref_base(c),
+            };
             let n = used.entry(base.clone()).or_insert(0);
             *n += 1;
             let bom_ref = if *n == 1 { base } else { format!("{base}#{n}") };
-            (c, bom_ref)
+            let children = ref_nodes(&c.children, Some(&bom_ref), used);
+            RefNode {
+                component: c,
+                bom_ref,
+                children,
+            }
         })
         .collect()
+}
+
+/// The component tree in canonical output order, shared by all renderers.
+pub(crate) fn ref_tree(sbom: &Sbom) -> Vec<RefNode<'_>> {
+    ref_nodes(&sbom.components, None, &mut HashMap::new())
+}
+
+/// Each component with the `bom-ref` [`render`] gives it, in output order,
+/// nested components right after their parent. Duplicates of one base get a
+/// `#n` suffix. Other documents (VEX, audit) use this to point at the same
+/// components.
+pub fn component_refs(sbom: &Sbom) -> Vec<(&Component, String)> {
+    fn flat<'a>(nodes: Vec<RefNode<'a>>, out: &mut Vec<(&'a Component, String)>) {
+        for n in nodes {
+            out.push((n.component, n.bom_ref));
+            flat(n.children, out);
+        }
+    }
+    let mut out = Vec::new();
+    flat(ref_tree(sbom), &mut out);
+    out
+}
+
+fn comp_of(n: RefNode<'_>) -> Comp {
+    let c = n.component;
+    let mut properties = props(&c.properties);
+    if let Some(a) = &c.arch {
+        properties.insert(
+            0,
+            Prop {
+                name: ARCH.into(),
+                value: a.clone(),
+            },
+        );
+    }
+    if c.kind == ComponentKind::Application {
+        properties.insert(
+            0,
+            Prop {
+                name: KIND.into(),
+                value: KIND_APPLICATION.into(),
+            },
+        );
+    }
+    Comp {
+        ty: type_of(c.kind).into(),
+        bom_ref: n.bom_ref,
+        name: c.name.clone(),
+        version: c.version.clone(),
+        purl: Some(c.purl.clone()),
+        hashes: hashes(&c.digest),
+        properties,
+        components: n.children.into_iter().map(comp_of).collect(),
+    }
 }
 
 /// Render CycloneDX 1.6 JSON (pretty, trailing newline).
 pub fn render(sbom: &Sbom, deterministic: bool) -> String {
     let mut components: Vec<Comp> = sbom.distro.iter().map(os_comp).collect();
-    for (c, bom_ref) in component_refs(sbom) {
-        let mut properties = props(&c.properties);
-        if let Some(a) = &c.arch {
-            properties.insert(
-                0,
-                Prop {
-                    name: ARCH.into(),
-                    value: a.clone(),
-                },
-            );
-        }
-        components.push(Comp {
-            ty: type_of(c.kind).into(),
-            bom_ref,
-            name: c.name.clone(),
-            version: c.version.clone(),
-            purl: Some(c.purl.clone()),
-            hashes: hashes(&c.digest),
-            properties,
-        });
-    }
+    components.extend(ref_tree(sbom).into_iter().map(comp_of));
     let mut bom = Bom {
         bom_format: "CycloneDX".into(),
         spec_version: "1.6".into(),
@@ -232,6 +291,7 @@ pub fn render(sbom: &Sbom, deterministic: bool) -> String {
                     purl: None,
                     hashes: Vec::new(),
                     properties: Vec::new(),
+                    components: Vec::new(),
                 }],
             }),
             component: Comp {
@@ -242,6 +302,7 @@ pub fn render(sbom: &Sbom, deterministic: bool) -> String {
                 purl: None,
                 hashes: Vec::new(),
                 properties: Vec::new(),
+                components: Vec::new(),
             },
         },
         components,
@@ -278,49 +339,65 @@ pub fn parse(json: &str) -> Result<Sbom> {
     })?;
     let mut distro = None;
     let mut components = Vec::new();
-    for c in bom.components {
-        let mut properties: BTreeMap<String, String> = c
-            .properties
-            .into_iter()
-            .map(|p| (p.name, p.value))
-            .collect();
-        let kind = match c.ty.as_str() {
-            "operating-system" => {
-                distro = Some(Distro {
-                    id: c.name,
-                    version_id: c.version,
-                    pretty_name: properties.remove(PRETTY),
-                    id_like: properties
-                        .remove(ID_LIKE)
-                        .map(|s| s.split_whitespace().map(str::to_string).collect())
-                        .unwrap_or_default(),
-                });
-                continue;
-            }
-            "library" => ComponentKind::OsPackage,
-            "application" => ComponentKind::HelmChart,
-            "container" => ComponentKind::ContainerImage,
-            _ => continue,
-        };
-        let digest = c.hashes.first().and_then(|h| match h.alg.as_str() {
-            "SHA-256" => Some(format!("sha256:{}", h.content)),
-            "SHA-512" => Some(format!("sha512:{}", h.content)),
-            _ => None,
-        });
-        components.push(Component {
-            kind,
-            name: c.name,
-            version: c.version,
-            purl: c.purl.unwrap_or_default(),
-            arch: properties.remove(ARCH),
-            digest,
-            properties,
-        });
+    for mut c in bom.components {
+        if c.ty == "operating-system" {
+            let mut properties: BTreeMap<String, String> = std::mem::take(&mut c.properties)
+                .into_iter()
+                .map(|p| (p.name, p.value))
+                .collect();
+            distro = Some(Distro {
+                id: c.name,
+                version_id: c.version,
+                pretty_name: properties.remove(PRETTY),
+                id_like: properties
+                    .remove(ID_LIKE)
+                    .map(|s| s.split_whitespace().map(str::to_string).collect())
+                    .unwrap_or_default(),
+            });
+        } else if let Some(c) = component_of(c) {
+            components.push(c);
+        }
     }
     Ok(Sbom {
         machine: bom.metadata.component.name,
         generated_at: bom.metadata.timestamp,
         distro,
         components,
+    })
+}
+
+/// Map one CycloneDX component and its nested ones; unknown types are skipped.
+fn component_of(c: Comp) -> Option<Component> {
+    let mut properties: BTreeMap<String, String> = c
+        .properties
+        .into_iter()
+        .map(|p| (p.name, p.value))
+        .collect();
+    let kind = match c.ty.as_str() {
+        "library" => ComponentKind::OsPackage,
+        "application" => {
+            if properties.remove(KIND).as_deref() == Some(KIND_APPLICATION) {
+                ComponentKind::Application
+            } else {
+                ComponentKind::HelmChart
+            }
+        }
+        "container" => ComponentKind::ContainerImage,
+        _ => return None,
+    };
+    let digest = c.hashes.first().and_then(|h| match h.alg.as_str() {
+        "SHA-256" => Some(format!("sha256:{}", h.content)),
+        "SHA-512" => Some(format!("sha512:{}", h.content)),
+        _ => None,
+    });
+    Some(Component {
+        kind,
+        name: c.name,
+        version: c.version,
+        purl: c.purl.unwrap_or_default(),
+        arch: properties.remove(ARCH),
+        digest,
+        properties,
+        children: c.components.into_iter().filter_map(component_of).collect(),
     })
 }

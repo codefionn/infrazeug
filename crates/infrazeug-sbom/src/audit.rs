@@ -80,7 +80,13 @@ impl Severity {
 
     /// Map a database string such as `LOW`, `MODERATE`, `negligible`.
     fn from_label(s: &str) -> Option<Self> {
-        match s.trim().trim_end_matches('*').trim().to_ascii_lowercase().as_str() {
+        match s
+            .trim()
+            .trim_end_matches('*')
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "negligible" | "unimportant" | "low" => Some(Self::Low),
             "moderate" | "medium" => Some(Self::Medium),
             "important" | "high" => Some(Self::High),
@@ -200,6 +206,24 @@ pub enum Target {
     Unchecked(String),
 }
 
+/// Applications are audited through their explicit OSV mapping only.
+fn application_target(c: &Component) -> Target {
+    let prop = |k: &str| c.properties.get(k).filter(|v| !v.is_empty());
+    match (
+        prop(crate::model::PROP_OSV_ECOSYSTEM),
+        prop(crate::model::PROP_OSV_NAME),
+        c.version.as_ref(),
+    ) {
+        (Some(e), Some(n), Some(v)) => Target::Query(Query {
+            ecosystem: e.clone(),
+            name: n.clone(),
+            version: v.clone(),
+        }),
+        (Some(_), Some(_), None) => Target::Unchecked("no version".into()),
+        _ => Target::Unchecked("application: no OSV mapping".into()),
+    }
+}
+
 /// Decide how `c` is audited on a host with `distro`.
 pub fn target(distro: Option<&Distro>, c: &Component) -> Target {
     match c.kind {
@@ -209,6 +233,7 @@ pub fn target(distro: Option<&Distro>, c: &Component) -> Target {
         ComponentKind::ContainerImage => {
             return Target::Unchecked("container image: layers are not scanned".into())
         }
+        ComponentKind::Application => return application_target(c),
         ComponentKind::OsPackage => {}
     }
     let Some(d) = distro else {
@@ -231,9 +256,9 @@ pub fn target(distro: Option<&Distro>, c: &Component) -> Target {
 
 /// Distinct queries `sbom` needs, sorted.
 pub fn queries(sbom: &Sbom) -> Vec<Query> {
-    sbom.components
-        .iter()
-        .filter_map(|c| match target(sbom.distro.as_ref(), c) {
+    component_refs(sbom)
+        .into_iter()
+        .filter_map(|(c, _)| match target(sbom.distro.as_ref(), c) {
             Target::Query(q) => Some(q),
             Target::Unchecked(_) => None,
         })
@@ -427,6 +452,7 @@ pub fn to_json(reports: &[MachineReport], min: Severity) -> Value {
                         ComponentKind::OsPackage => "os",
                         ComponentKind::HelmChart => "helm",
                         ComponentKind::ContainerImage => "image",
+                        ComponentKind::Application => "app",
                     },
                     "name": u.name,
                     "version": u.version,
@@ -471,6 +497,7 @@ mod tests {
             arch: None,
             digest: None,
             properties,
+            children: Vec::new(),
         }
     }
 
@@ -530,5 +557,41 @@ mod tests {
             version: "3.0.9".into(),
         };
         assert_eq!(vuln_info(&v, &q).fixed.as_deref(), Some("3.0.10-1"));
+    }
+
+    #[test]
+    fn applications_use_their_osv_mapping_and_nested_ones_are_queried() {
+        let k3s = crate::probe::parse_k3s(
+            include_str!("../tests/fixtures/k3s-version.txt"),
+            Some(include_str!("../tests/fixtures/k3s-ctr-version.txt")),
+        )
+        .unwrap();
+        let mut plain = k3s.clone();
+        plain.children.clear();
+        plain.properties.clear();
+        plain.name = "mystery".into();
+        plain.purl = "pkg:generic/mystery@1".into();
+        let sbom = Sbom {
+            machine: "m".into(),
+            generated_at: None,
+            distro: None,
+            components: vec![k3s, plain.clone()],
+        };
+        let q = queries(&sbom);
+        let got: Vec<(&str, &str, &str)> = q
+            .iter()
+            .map(|q| (q.ecosystem.as_str(), q.name.as_str(), q.version.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Go", "github.com/containerd/containerd", "1.7.17-k3s1"),
+                ("Go", "github.com/k3s-io/k3s", "1.30.4"),
+                ("Go", "k8s.io/kubernetes", "1.30.4"),
+            ]
+        );
+        assert!(
+            matches!(target(None, &plain), Target::Unchecked(r) if r.contains("no OSV mapping"))
+        );
     }
 }

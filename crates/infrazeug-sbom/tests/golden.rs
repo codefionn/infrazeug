@@ -2,7 +2,10 @@
 //! `UPDATE_GOLDEN=1 cargo test -p infrazeug-sbom --test golden`
 //! (covers both `golden.cdx.json` and `golden.spdx.json`).
 
-use infrazeug_sbom::{cluster, cyclonedx, osrelease, packages, spdx, Sbom, SbomFormat};
+use infrazeug_sbom::{
+    cluster, cyclonedx, osrelease, packages, probe, spdx, Component, ComponentKind, Sbom,
+    SbomFormat,
+};
 
 const GOLDEN: &str = "tests/fixtures/golden.cdx.json";
 
@@ -201,4 +204,117 @@ fn format_picks_suffix_and_renderer() {
         SbomFormat::CycloneDx.render(&s, true),
         cyclonedx::render(&s, true)
     );
+}
+
+// Nested components and applications.
+
+const NESTED: &str = "tests/fixtures/nested.cdx.json";
+const NESTED_SPDX: &str = "tests/fixtures/nested.spdx.json";
+
+fn nested_sample(reverse: bool) -> Sbom {
+    let distro = osrelease::parse(include_str!("fixtures/os-release.debian"));
+    let mut components =
+        packages::parse_dpkg(include_str!("fixtures/dpkg-query.txt"), distro.as_ref());
+    components.extend(cluster::parse_helm_list(include_str!("fixtures/helm-list.json")).unwrap());
+    components.push(
+        probe::parse_k3s(
+            include_str!("fixtures/k3s-version.txt"),
+            Some(include_str!("fixtures/k3s-ctr-version.txt")),
+        )
+        .unwrap(),
+    );
+    components.push(probe::parse_kubectl(include_str!("fixtures/kubectl-version.json")).unwrap());
+    if reverse {
+        components.reverse();
+        components[..].iter_mut().for_each(|c| c.children.reverse());
+    }
+    Sbom {
+        machine: "node-1".into(),
+        generated_at: Some("2026-10-27T10:15:00Z".into()),
+        distro,
+        components,
+    }
+}
+
+fn golden(path: &str, out: &str) {
+    let path = format!("{}/{path}", env!("CARGO_MANIFEST_DIR"));
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, out).unwrap();
+    }
+    assert_eq!(out, std::fs::read_to_string(&path).unwrap());
+}
+
+#[test]
+fn nested_matches_golden() {
+    golden(NESTED, &cyclonedx::render(&nested_sample(false), true));
+    golden(NESTED_SPDX, &spdx::render(&nested_sample(false), true));
+}
+
+#[test]
+fn nested_deterministic_with_reordered_input() {
+    assert_eq!(
+        cyclonedx::render(&nested_sample(false), true),
+        cyclonedx::render(&nested_sample(true), true)
+    );
+    assert_eq!(
+        spdx::render(&nested_sample(false), true),
+        spdx::render(&nested_sample(true), true)
+    );
+}
+
+fn canon(mut cs: Vec<Component>) -> Vec<Component> {
+    cs.sort_by(|a, b| (a.kind, &a.name, &a.purl).cmp(&(b.kind, &b.name, &b.purl)));
+    for c in &mut cs {
+        c.children = canon(std::mem::take(&mut c.children));
+    }
+    cs
+}
+
+#[test]
+fn nested_round_trips() {
+    let s = nested_sample(false);
+    let back = cyclonedx::parse(&cyclonedx::render(&s, false)).unwrap();
+    assert_eq!(canon(back.components.clone()), canon(s.components.clone()));
+    let k3s = back.components.iter().find(|c| c.name == "k3s").unwrap();
+    assert_eq!(k3s.kind, ComponentKind::Application);
+    assert_eq!(k3s.children.len(), 2);
+    // Helm charts share the CycloneDX type and stay helm charts.
+    assert!(back
+        .components
+        .iter()
+        .any(|c| c.kind == ComponentKind::HelmChart));
+    // The marker property is not left on the component.
+    assert!(!k3s.properties.contains_key("infrazeug:kind"));
+}
+
+#[test]
+fn nested_components_have_unique_refs_and_spdx_contains() {
+    let s = nested_sample(false);
+    let refs = cyclonedx::component_refs(&s);
+    let mut seen = std::collections::HashSet::new();
+    assert!(refs.iter().all(|(_, r)| seen.insert(r.clone())));
+    // k3s, kubectl, plus the two children of k3s are all listed.
+    assert!(refs
+        .iter()
+        .any(|(c, r)| c.name == "containerd" && r.contains('>')));
+
+    let doc: serde_json::Value = serde_json::from_str(&spdx::render(&s, true)).unwrap();
+    let rels = doc["relationships"].as_array().unwrap();
+    assert_eq!(rels.len(), doc["packages"].as_array().unwrap().len());
+    let contains: Vec<_> = rels
+        .iter()
+        .filter(|r| r["relationshipType"] == "CONTAINS")
+        .collect();
+    assert_eq!(contains.len(), 2);
+    assert!(contains
+        .iter()
+        .all(|r| r["spdxElementId"].as_str().unwrap().contains("-k3s")));
+}
+
+#[test]
+fn stage3_golden_still_parses() {
+    let old = std::fs::read_to_string(format!("{}/{GOLDEN}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    assert!(!old.contains("infrazeug:kind"));
+    let back = cyclonedx::parse(&old).unwrap();
+    assert_eq!(canon(back.components), canon(sample(false).components));
 }
