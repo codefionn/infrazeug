@@ -414,6 +414,9 @@ const BOOL_FLAGS: &[&str] = &[
     "--debug",
     "--disable-compression",
     "--burst-limit-none",
+    "--kube-insecure-skip-tls-verify",
+    "--match-server-version",
+    "--warnings-as-errors",
 ];
 
 /// Skip launch wrappers (`sudo`, `env VAR=x`, leading `VAR=x`, `exec`, ...)
@@ -614,6 +617,20 @@ mod tests {
             ]))
         );
         assert_eq!(ctx_from_tokens(&t("ls -la")), None);
+    }
+
+    #[test]
+    fn bool_global_flags_do_not_swallow_the_subcommand() {
+        assert_eq!(
+            ctx_from_tokens(&t("helm --kube-insecure-skip-tls-verify upgrade x")),
+            Some(KubeCtx::Helm(t("helm --kube-insecure-skip-tls-verify")))
+        );
+        assert_eq!(
+            ctx_from_tokens(&t("kubectl --match-server-version --warnings-as-errors apply -f x")),
+            Some(KubeCtx::Kubectl(t(
+                "kubectl --match-server-version --warnings-as-errors"
+            )))
+        );
     }
 
     #[test]
