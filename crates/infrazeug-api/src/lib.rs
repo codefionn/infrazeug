@@ -53,6 +53,7 @@ pub mod transport_env;
 pub mod dynamic;
 mod emulation;
 mod native_builder;
+pub mod sbom_hook;
 mod ssh_auth;
 
 pub use cli::{
@@ -87,6 +88,7 @@ pub use infrazeug_native::{
 };
 pub use infrazeug_shell::{self, argv, EnvVarSource, FileSource, ShellOp, SyncDirOptions};
 pub use infrazeug_templates::{self, escape, template};
+pub use sbom_hook::SbomConfig;
 
 use infrazeug_core::exec::OpExecutor;
 use infrazeug_core::infra::{barrier_node, local_machine, remote_machine, shell_node};
@@ -109,6 +111,8 @@ use std::sync::Arc;
 pub struct PlaybookBundle {
     pub infra: Infra,
     pub methods: MethodRegistry,
+    /// Post-apply SBOM settings (not part of `Infra`, so never serialized or digested).
+    pub sbom: SbomConfig,
 }
 
 impl PlaybookBundle {
@@ -116,7 +120,13 @@ impl PlaybookBundle {
         Self {
             infra,
             methods: MethodRegistry::new(),
+            sbom: SbomConfig::default(),
         }
+    }
+
+    pub fn with_sbom(mut self, sbom: SbomConfig) -> Self {
+        self.sbom = sbom;
+        self
     }
 
     pub fn from_infra(infra: Infra) -> Self {
@@ -146,6 +156,7 @@ impl PlaybookBundle {
         Self {
             infra: self.infra.with_tag_filter(tags),
             methods: self.methods.clone(),
+            sbom: self.sbom.clone(),
         }
     }
 
@@ -153,6 +164,7 @@ impl PlaybookBundle {
         Self {
             infra: self.infra.with_default_remote_transport(choice),
             methods: self.methods,
+            sbom: self.sbom,
         }
     }
 
@@ -160,6 +172,7 @@ impl PlaybookBundle {
         Self {
             infra: self.infra.with_runtime(runtime),
             methods: self.methods,
+            sbom: self.sbom,
         }
     }
 
@@ -167,6 +180,7 @@ impl PlaybookBundle {
         Self {
             infra: self.infra.with_transport_choice(machine_id, choice),
             methods: self.methods,
+            sbom: self.sbom,
         }
     }
 }
@@ -229,6 +243,10 @@ pub struct ApplyOptions {
     pub emulate_first: bool,
     pub unpinned: bool,
     pub debug: bool,
+    /// Skip the post-apply SBOM collection (`--no-sbom`).
+    pub no_sbom: bool,
+    /// Write a deterministic repo copy of each SBOM here (`--sbom-repo`).
+    pub sbom_repo: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -428,6 +446,7 @@ async fn run_apply_prepared(
     commands_rx: Option<tokio::sync::mpsc::Receiver<infrazeug_core::SchedCommand>>,
     plan: Plan,
     methods: MethodRegistry,
+    sbom: Option<SbomConfig>,
 ) -> anyhow::Result<(RunReport, infrazeug_core::RunGuard, TestReport)> {
     let PreparedRun {
         prepared,
@@ -441,6 +460,7 @@ async fn run_apply_prepared(
         transport_as_native(Arc::clone(&factory)),
     );
     let executor: Arc<dyn OpExecutor> = factory;
+    let sbom_executor = Arc::clone(&executor);
     let result = prepared
         .infra
         .run_apply_with_guard_unlocked(
@@ -455,7 +475,13 @@ async fn run_apply_prepared(
             vault,
         )
         .await;
-    if let Ok((_, ref g)) = &result {
+    if let Ok((report, ref g)) = &result {
+        // Only a real apply with no failed node; containers must still be up.
+        if let (RunMode::Apply, Some(cfg)) = (mode, &sbom) {
+            if !report_has_failures(report) {
+                sbom_hook::run_hook(&prepared.infra, report, sbom_executor.as_ref(), cfg).await;
+            }
+        }
         teardown_containers(&prepared, g).await.ok();
     }
     result.map(|(r, g)| (r, g, test_report)).map_err(Into::into)
@@ -486,6 +512,7 @@ async fn run_apply_with_transports(
         commands_rx,
         plan,
         bundle.methods.clone(),
+        None,
     )
     .await
 }
@@ -560,6 +587,11 @@ pub async fn apply_bundle(
     let plan = bundle
         .infra
         .resolve_plan(plan_on_disk.as_ref(), opts.force)?;
+    let sbom = bundle.sbom.resolve(
+        opts.no_sbom,
+        opts.sbom_repo.clone(),
+        sbom_hook::env_value().as_deref(),
+    );
 
     if opts.tui {
         let (tui_interact, prompt_rx) = TuiInteractor::pair();
@@ -585,6 +617,7 @@ pub async fn apply_bundle(
                 Some(cmd_rx),
                 plan,
                 bundle.methods,
+                sbom,
             )
             .await
         });
@@ -617,6 +650,7 @@ pub async fn apply_bundle(
                 None,
                 plan,
                 bundle.methods,
+                sbom,
             )
             .await
         });
@@ -625,8 +659,7 @@ pub async fn apply_bundle(
         guard.teardown().ok();
         Ok(report)
     } else {
-        let interact: Arc<dyn Interactor> = if std::io::IsTerminal::is_terminal(&std::io::stdin())
-        {
+        let interact: Arc<dyn Interactor> = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             Arc::new(LineInteractor)
         } else {
             Arc::new(AutoDenyInteractor)
@@ -661,6 +694,7 @@ pub async fn apply_bundle(
             None,
             plan,
             bundle.methods.clone(),
+            sbom,
         )
         .await?;
         if let Some(task) = debug_task {
@@ -1436,6 +1470,7 @@ pub mod builder {
             PlaybookBundle {
                 infra,
                 methods: self.methods,
+                sbom: SbomConfig::default(),
             }
         }
 

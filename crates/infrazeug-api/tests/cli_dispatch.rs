@@ -86,3 +86,27 @@ async fn run_rejects_unknown_playbook() {
         .expect_err("unknown playbook");
     assert!(err.to_string().contains("unknown playbook"));
 }
+
+#[tokio::test]
+async fn run_accepts_sbom_flags() {
+    let dir = std::env::temp_dir().join(format!("izg-sbom-cli-{}", Uuid::new_v4()));
+    run(
+        [
+            "bin",
+            "apply",
+            "--no-sbom",
+            "--sbom-repo",
+            dir.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from),
+        RunConfig::new("cli-dispatch-test"),
+        |ctx| match ctx {
+            RunBuildContext::Playbook(_) => tiny_bundle(),
+            RunBuildContext::Pull(_) => unreachable!(),
+        },
+    )
+    .await
+    .expect("apply with sbom flags");
+    assert!(!dir.exists(), "--no-sbom must not write a repo copy");
+}

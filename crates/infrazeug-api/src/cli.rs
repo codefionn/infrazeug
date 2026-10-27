@@ -9,6 +9,7 @@ use crate::pull_cli::{
     attach_pull_subcommands, dispatch_pull, parse_pull_subcommand, BootstrapExec, PullCommandSet,
 };
 use crate::report_emit::{debug_requested, print_run_report, report_has_failures};
+use crate::sbom_hook::SbomConfig;
 use crate::transport_env::{parse_transport_name, transport_name};
 use crate::{
     apply_bundle, default_infra, test_infra, ApplyOptions, Infra, PlaybookBundle, TestOptions,
@@ -99,6 +100,8 @@ pub struct RunConfig {
     pub mcp: Option<McpBuilderFactory>,
     /// Name used when `--playbook` is not passed (must match a [`PlaybookRegistry`] entry if used).
     pub default_playbook: &'static str,
+    /// Post-apply SBOM settings; copied onto the bundle by [`run`].
+    pub sbom: SbomConfig,
 }
 
 impl RunConfig {
@@ -112,7 +115,44 @@ impl RunConfig {
             extras: &[],
             mcp: None,
             default_playbook: "default",
+            sbom: SbomConfig::default(),
         }
+    }
+
+    /// Replace the SBOM settings wholesale.
+    pub fn sbom(mut self, sbom: SbomConfig) -> Self {
+        self.sbom = sbom;
+        self
+    }
+
+    /// Write a deterministic per-machine repo copy of each SBOM into `dir`.
+    pub fn sbom_repo_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.sbom = self.sbom.repo_dir(dir);
+        self
+    }
+
+    /// Snapshots kept per machine in the home store (default 10).
+    pub fn sbom_keep(mut self, keep: usize) -> Self {
+        self.sbom = self.sbom.keep(keep);
+        self
+    }
+
+    /// Collect the Local machine named `machine` too (skipped by default).
+    pub fn sbom_include_local(mut self, machine: impl Into<String>) -> Self {
+        self.sbom = self.sbom.include_local(machine);
+        self
+    }
+
+    /// Never collect the machine named `machine`.
+    pub fn sbom_exclude(mut self, machine: impl Into<String>) -> Self {
+        self.sbom = self.sbom.exclude(machine);
+        self
+    }
+
+    /// Turn the post-apply SBOM off for this binary.
+    pub fn no_sbom(mut self) -> Self {
+        self.sbom = self.sbom.disabled();
+        self
     }
 
     pub fn default_playbook(mut self, name: &'static str) -> Self {
@@ -192,6 +232,8 @@ pub struct ApplyParsed {
     pub debug: bool,
     pub transport: Option<TransportChoice>,
     pub plan: Option<PathBuf>,
+    pub no_sbom: bool,
+    pub sbom_repo: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -254,6 +296,17 @@ pub enum PlaybookCommands {
         transport: Option<String>,
         #[arg(long = "tag", help = TAG_HELP)]
         tags: Vec<String>,
+        #[arg(
+            long,
+            help = "Skip the post-apply SBOM collection; env INFRAZEUG_SBOM=0"
+        )]
+        no_sbom: bool,
+        #[arg(
+            long,
+            value_name = "DIR",
+            help = "Also write a deterministic <DIR>/<machine>.cdx.json per machine"
+        )]
+        sbom_repo: Option<PathBuf>,
         plan: Option<PathBuf>,
     },
     Test {
@@ -317,8 +370,12 @@ impl PlaybookCommands {
                 debug,
                 transport,
                 tags: _,
+                no_sbom,
+                sbom_repo,
                 plan,
             } => PlaybookCommand::Apply(ApplyParsed {
+                no_sbom: *no_sbom,
+                sbom_repo: sbom_repo.clone(),
                 tui: *tui,
                 watch: *watch,
                 dry_run: *dry_run,
@@ -493,7 +550,12 @@ pub async fn run(
     let playbook_cmd = parse_playbook_subcommand(&name, &matches, config.commands)?;
     let playbook_sel = matches.get_one::<String>(PLAYBOOK_FLAG).cloned();
     let ctx = playbook_cmd.to_context().with_playbook(playbook_sel);
-    let bundle = build_infra(RunBuildContext::Playbook(&ctx))?;
+    let mut bundle = build_infra(RunBuildContext::Playbook(&ctx))?;
+    let mut sbom = config.sbom.clone();
+    if sbom.store_name.is_none() {
+        sbom.store_name = Some(config.name.to_string());
+    }
+    bundle.sbom = sbom;
     log_remote_transports(&bundle.infra);
     dispatch(&bundle, &playbook_cmd).await
 }
@@ -565,6 +627,8 @@ pub async fn dispatch(bundle: &PlaybookBundle, cmd: &PlaybookCommands) -> anyhow
             debug,
             transport,
             tags,
+            no_sbom,
+            sbom_repo,
             plan,
         } => {
             let bundle = apply_transport_cli_override(
@@ -583,6 +647,8 @@ pub async fn dispatch(bundle: &PlaybookBundle, cmd: &PlaybookCommands) -> anyhow
                     unpinned: *unpinned,
                     debug: *debug,
                     plan_path: plan.clone(),
+                    no_sbom: *no_sbom,
+                    sbom_repo: sbom_repo.clone(),
                 },
             )
             .await?;

@@ -414,8 +414,13 @@ async fn resolve_verified_agent(bootstrap: &Bootstrap) -> anyhow::Result<PathBuf
     let sig = store.get_agent_sig(digest).await?.ok_or_else(|| {
         anyhow::anyhow!("agent signature agents/{digest}.sig not in store; refusing to run")
     })?;
-    verify_agent_artifact(&agent_bytes, &bootstrap.agent_digest, &sig, &bootstrap.agent_signer)
-        .map_err(|e| anyhow::anyhow!("agent verification failed: {e}"))?;
+    verify_agent_artifact(
+        &agent_bytes,
+        &bootstrap.agent_digest,
+        &sig,
+        &bootstrap.agent_signer,
+    )
+    .map_err(|e| anyhow::anyhow!("agent verification failed: {e}"))?;
 
     // Exec the verified bytes from a private temp file (0700 dir, 0755 file).
     let dir = std::env::temp_dir().join(format!("infrazeug-bootstrap-{}", std::process::id()));
