@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 use infrazeug_api::builder::{self, InfraBuilder};
-use infrazeug_api::sbom_hook::{run_hook, SbomConfig, SBOM_ENV};
+use infrazeug_api::sbom_hook::{run_hook_warnings, SbomConfig, SBOM_ENV};
 use infrazeug_api::{
     apply_bundle, test_infra, ApplyOptions, MachineId, NodeId, PlaybookBundle, Targets, TestOptions,
 };
@@ -234,8 +234,10 @@ async fn one_failing_host_does_not_block_others() {
     let exec = FakeExec {
         broken: vec![bad.id],
     };
-    let stored = run_hook(&infra, &report, &exec, &cfg).await;
+    let (stored, warnings) = run_hook_warnings(&infra, &report, &exec, &cfg).await;
     assert_eq!(stored, ["good"]);
+    assert!(warnings.iter().any(|(m, _)| m == "bad"), "{warnings:?}");
+    assert!(!warnings.iter().any(|(m, _)| m == "good"));
     let body = std::fs::read_to_string(root.path().join("good/latest.cdx.json")).unwrap();
     assert!(body.contains("pkg:deb/debian/openssl@3.0.11-1?arch=amd64&distro=debian-12"));
     assert!(!root.path().join("bad").exists());

@@ -154,11 +154,33 @@ pub async fn run_hook(
     executor: &dyn OpExecutor,
     cfg: &SbomConfig,
 ) -> Vec<String> {
+    run_hook_warnings(infra, report, executor, cfg).await.0
+}
+
+/// Print a warning to stderr unless a terminal UI owns the screen. The default
+/// tracing filter hides WARN, so stderr is what makes a dropped SBOM visible.
+fn emit_warning(machine: &str, msg: &str) {
+    tracing::warn!(machine = %machine, "sbom: {msg}");
+    if !crate::report_emit::terminal_ui_active() {
+        eprintln!("warning: sbom: {machine}: {msg}");
+    }
+}
+
+/// Like [`run_hook`], but also returns every `(machine, message)` warning raised.
+pub async fn run_hook_warnings(
+    infra: &Infra,
+    report: &RunReport,
+    executor: &dyn OpExecutor,
+    cfg: &SbomConfig,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut warnings: Vec<(String, String)> = Vec::new();
     let store = match cfg.store() {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!(error = %e, "sbom: no store location, skipping");
-            return Vec::new();
+            let msg = format!("no store location, skipping: {e}");
+            emit_warning("-", &msg);
+            warnings.push(("-".to_string(), msg));
+            return (Vec::new(), warnings);
         }
     };
     let touched: BTreeSet<MachineId> = report.entries.iter().map(|e| e.machine_id).collect();
@@ -170,24 +192,34 @@ pub async fn run_hook(
             let fut = collect_machine(infra, report, executor, m);
             match tokio::time::timeout(MACHINE_TIMEOUT, fut).await {
                 Ok(r) => (m, r),
-                Err(_) => (m, Err("collection timed out".to_string())),
+                Err(_) => (m, (Err("collection timed out".to_string()), Vec::new())),
             }
         });
     let mut stored = Vec::new();
-    for (m, result) in futures::future::join_all(jobs).await {
+    for (m, (result, soft)) in futures::future::join_all(jobs).await {
+        for w in soft {
+            emit_warning(&m.name, &w);
+            warnings.push((m.name.clone(), w));
+        }
         let sbom = match result {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(machine = %m.name, error = %e, "sbom: collection failed");
+                let msg = format!("collection failed: {e}");
+                emit_warning(&m.name, &msg);
+                warnings.push((m.name.clone(), msg));
                 continue;
             }
         };
         match persist(&store, cfg, &sbom) {
             Ok(()) => stored.push(m.name.clone()),
-            Err(e) => tracing::warn!(machine = %m.name, error = %e, "sbom: write failed"),
+            Err(e) => {
+                let msg = format!("write failed: {e}");
+                emit_warning(&m.name, &msg);
+                warnings.push((m.name.clone(), msg));
+            }
         }
     }
-    stored
+    (stored, warnings)
 }
 
 fn persist(store: &Store, cfg: &SbomConfig, sbom: &Sbom) -> infrazeug_sbom::Result<()> {
@@ -219,6 +251,18 @@ async fn collect_machine(
     report: &RunReport,
     exec: &dyn OpExecutor,
     m: &Machine,
+) -> (Result<Sbom, String>, Vec<String>) {
+    let mut soft: Vec<String> = Vec::new();
+    let r = collect_inner(infra, report, exec, m, &mut soft).await;
+    (r, soft)
+}
+
+async fn collect_inner(
+    infra: &Infra,
+    report: &RunReport,
+    exec: &dyn OpExecutor,
+    m: &Machine,
+    soft: &mut Vec<String>,
 ) -> Result<Sbom, String> {
     let mut components: Vec<Component> = Vec::new();
     let mut distro: Option<Distro> = None;
@@ -267,7 +311,7 @@ async fn collect_machine(
                     }
                 }
             }
-            Err(e) => tracing::warn!(machine = %m.name, error = %e, "sbom: {what} failed"),
+            Err(e) => soft.push(format!("{what} failed: {e}")),
         }
     }
 
@@ -275,7 +319,7 @@ async fn collect_machine(
         if !cluster_ok {
             return Err(e);
         }
-        tracing::warn!(machine = %m.name, error = %e, "sbom: host packages unavailable");
+        soft.push(format!("host packages unavailable: {e}"));
     }
     Ok(Sbom {
         machine: m.name.clone(),
