@@ -551,7 +551,8 @@ pub async fn run(
     let playbook_sel = matches.get_one::<String>(PLAYBOOK_FLAG).cloned();
     let ctx = playbook_cmd.to_context().with_playbook(playbook_sel);
     let mut bundle = build_infra(RunBuildContext::Playbook(&ctx))?;
-    let mut sbom = config.sbom.clone();
+    // Bundle-set values win over RunConfig; see `SbomConfig` for the rule.
+    let mut sbom = bundle.sbom.clone().merge(&config.sbom);
     if sbom.store_name.is_none() {
         sbom.store_name = Some(config.name.to_string());
     }

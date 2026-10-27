@@ -437,6 +437,19 @@ fn apply_needs_vault_unlock(infra: &Infra) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// SBOM warnings collected while a terminal UI is active; printed to stderr
+/// after the UI is gone.
+type SbomWarnings = Arc<std::sync::Mutex<Vec<String>>>;
+
+fn print_sbom_warnings(w: &SbomWarnings) {
+    if let Ok(v) = w.lock() {
+        for line in v.iter() {
+            eprintln!("{line}");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_apply_prepared(
     prep: PreparedRun,
     vault: VaultSession,
@@ -447,6 +460,7 @@ async fn run_apply_prepared(
     plan: Plan,
     methods: MethodRegistry,
     sbom: Option<SbomConfig>,
+    sbom_warnings: Option<SbomWarnings>,
 ) -> anyhow::Result<(RunReport, infrazeug_core::RunGuard, TestReport)> {
     let PreparedRun {
         prepared,
@@ -461,6 +475,7 @@ async fn run_apply_prepared(
     );
     let executor: Arc<dyn OpExecutor> = factory;
     let sbom_executor = Arc::clone(&executor);
+    let warn_events = tui_events.clone();
     let result = prepared
         .infra
         .run_apply_with_guard_unlocked(
@@ -479,7 +494,25 @@ async fn run_apply_prepared(
         // Only a real apply with no failed node; containers must still be up.
         if let (RunMode::Apply, Some(cfg)) = (mode, &sbom) {
             if !report_has_failures(report) {
-                sbom_hook::run_hook(&prepared.infra, report, sbom_executor.as_ref(), cfg).await;
+                let (_, warns) =
+                    sbom_hook::run_hook_warnings(&prepared.infra, report, sbom_executor.as_ref(), cfg)
+                        .await;
+                // A terminal UI owns the screen: hand the warnings to the TUI
+                // log (if it still listens) and to the caller, which prints
+                // them once the UI has torn down.
+                if let Some(out) = &sbom_warnings {
+                    for (machine, msg) in warns {
+                        let line = format!("warning: sbom: {machine}: {msg}");
+                        if let Some(tx) = &warn_events {
+                            let _ = tx.send(infrazeug_core::SchedEvent::PlanWarning {
+                                message: line.clone(),
+                            });
+                        }
+                        if let Ok(mut v) = out.lock() {
+                            v.push(line);
+                        }
+                    }
+                }
             }
         }
         teardown_containers(&prepared, g).await.ok();
@@ -512,6 +545,7 @@ async fn run_apply_with_transports(
         commands_rx,
         plan,
         bundle.methods.clone(),
+        None,
         None,
     )
     .await
@@ -599,6 +633,8 @@ pub async fn apply_bundle(
         let (events_tx, events_rx) = tokio::sync::broadcast::channel(4096);
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
         let bundle = bundle.clone();
+        let sbom_warnings: SbomWarnings = Default::default();
+        let warnings_task = Arc::clone(&sbom_warnings);
         let apply_handle = tokio::spawn(async move {
             let ApplyStartup { prep, vault } = prepare_apply_startup(
                 &bundle.infra,
@@ -618,12 +654,14 @@ pub async fn apply_bundle(
                 plan,
                 bundle.methods,
                 sbom,
+                Some(warnings_task),
             )
             .await
         });
         let tui_result =
             infrazeug_tui::run_controller(events_rx, false, Some(prompt_rx), Some(cmd_tx)).await;
         let apply_result = apply_handle.await;
+        print_sbom_warnings(&sbom_warnings);
         tui_result?;
         let (report, guard, _) = apply_result??;
         guard.teardown().ok();
@@ -632,6 +670,8 @@ pub async fn apply_bundle(
         let interact: Arc<dyn Interactor> = Arc::new(NoPromptInteractor);
         let (events_tx, events_rx) = tokio::sync::broadcast::channel(4096);
         let bundle = bundle.clone();
+        let sbom_warnings: SbomWarnings = Default::default();
+        let warnings_task = Arc::clone(&sbom_warnings);
         let apply_handle = tokio::spawn(async move {
             let ApplyStartup { prep, vault } = prepare_apply_startup(
                 &bundle.infra,
@@ -651,15 +691,20 @@ pub async fn apply_bundle(
                 plan,
                 bundle.methods,
                 sbom,
+                Some(warnings_task),
             )
             .await
         });
-        infrazeug_tui::run_controller(events_rx, true, None, None).await?;
-        let (report, guard, _) = apply_handle.await??;
+        let watch_result = infrazeug_tui::run_controller(events_rx, true, None, None).await;
+        let apply_result = apply_handle.await;
+        print_sbom_warnings(&sbom_warnings);
+        watch_result?;
+        let (report, guard, _) = apply_result??;
         guard.teardown().ok();
         Ok(report)
     } else {
-        let interact: Arc<dyn Interactor> = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        let interact: Arc<dyn Interactor> = if std::io::IsTerminal::is_terminal(&std::io::stdin())
+        {
             Arc::new(LineInteractor)
         } else {
             Arc::new(AutoDenyInteractor)
@@ -695,6 +740,7 @@ pub async fn apply_bundle(
             plan,
             bundle.methods.clone(),
             sbom,
+            None,
         )
         .await?;
         if let Some(task) = debug_task {

@@ -45,7 +45,8 @@ pub fn parse_helm_list(json: &str) -> Result<Vec<Component>> {
         .into_iter()
         .map(|r| {
             let (chart, version) = split_chart(&r.chart);
-            // Chart repository is not in `helm list`; the chart name is the best key.
+            // Chart repository is not in `helm list`; the purl spec's
+            // fallback is the chart name as namespace.
             let mut properties = BTreeMap::from([
                 ("infrazeug:helm:release".to_string(), r.name),
                 ("infrazeug:helm:namespace".to_string(), r.namespace),
@@ -57,7 +58,7 @@ pub fn parse_helm_list(json: &str) -> Result<Vec<Component>> {
                 kind: ComponentKind::HelmChart,
                 name: chart.to_string(),
                 version: version.map(str::to_string),
-                purl: purl::build("helm", None, chart, version, &[]),
+                purl: purl::build("helm", Some(chart), chart, version, &[]),
                 arch: None,
                 digest: None,
                 properties,
@@ -88,7 +89,7 @@ impl ImageRef {
             Some(c) if slash.is_none_or(|s| c > s) => (&rest[..c], Some(rest[c + 1..].to_string())),
             _ => (rest, None),
         };
-        let (registry, repository) = match path.split_once('/') {
+        let (registry, mut repository) = match path.split_once('/') {
             Some((first, rest))
                 if first.contains('.') || first.contains(':') || first == "localhost" =>
             {
@@ -96,6 +97,15 @@ impl ImageRef {
             }
             Some(_) => ("docker.io".to_string(), path.to_string()),
             None => ("docker.io".to_string(), format!("library/{path}")),
+        };
+        let hub = matches!(registry.as_str(), "docker.io" | "index.docker.io");
+        if hub && !repository.contains('/') {
+            repository = format!("library/{repository}");
+        }
+        let registry = if hub {
+            "docker.io".to_string()
+        } else {
+            registry
         };
         Self {
             registry,
@@ -246,10 +256,7 @@ fn image_component(image: &str, digest: Option<String>, namespaces: BTreeSet<Str
             ("repository_url", &repo_url),
             ("tag", r.tag.as_deref().unwrap_or("")),
         ],
-    )
-    // The purl spec writes the digest separator as %3A.
-    .replace("@sha256:", "@sha256%3A")
-    .replace("@sha512:", "@sha512%3A");
+    );
     Component {
         kind: ComponentKind::ContainerImage,
         name: repo_url,
@@ -286,7 +293,7 @@ mod tests {
         assert_eq!(c.len(), 2);
         assert_eq!(c[0].name, "nginx");
         assert_eq!(c[0].version.as_deref(), Some("15.1.0"));
-        assert_eq!(c[0].purl, "pkg:helm/nginx@15.1.0");
+        assert_eq!(c[0].purl, "pkg:helm/nginx/nginx@15.1.0");
         assert_eq!(c[0].properties["infrazeug:helm:release"], "web");
         assert_eq!(c[0].properties["infrazeug:helm:app-version"], "1.25.1");
         assert_eq!(c[1].properties["infrazeug:helm:namespace"], "monitoring");
@@ -318,6 +325,18 @@ mod tests {
         assert_eq!(r.digest.as_deref(), Some(D));
         assert_eq!(r.name(), "app");
         assert_eq!(ImageRef::parse("grafana/grafana").registry, "docker.io");
+    }
+
+    #[test]
+    fn docker_hub_aliases_normalize() {
+        let a = image_component("docker.io/nginx:1.25", None, BTreeSet::new());
+        let b = image_component("nginx:1.25", None, BTreeSet::new());
+        let c = image_component("index.docker.io/nginx:1.25", None, BTreeSet::new());
+        assert_eq!(a, b);
+        assert_eq!(b, c);
+        assert_eq!(a.name, "docker.io/library/nginx");
+        let user = ImageRef::parse("docker.io/acme/app:1");
+        assert_eq!(user.repository, "acme/app");
     }
 
     #[test]

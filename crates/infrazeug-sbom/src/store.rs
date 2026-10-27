@@ -5,6 +5,8 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use sha2::{Digest, Sha256};
+
 use crate::time::{file_stamp, is_file_stamp, unix_secs};
 use crate::{Error, Result};
 
@@ -19,6 +21,10 @@ fn io<T>(path: &Path, r: std::io::Result<T>) -> Result<T> {
 }
 
 /// Make a machine or config name safe as one path segment.
+///
+/// When any character had to change, a short hash of the raw name is
+/// appended so `a/b` and `a_b` do not collide. Already-safe names are
+/// returned unchanged, so `sanitize` is idempotent.
 pub fn sanitize(name: &str) -> String {
     let s: String = name
         .chars()
@@ -30,11 +36,16 @@ pub fn sanitize(name: &str) -> String {
             }
         })
         .collect();
-    if s.is_empty() || s.chars().all(|c| c == '.') {
-        "_".into()
+    if s == name && !s.is_empty() && !s.chars().all(|c| c == '.') {
+        return s;
+    }
+    let base = if s.is_empty() || s.chars().all(|c| c == '.') {
+        "_".to_string()
     } else {
         s
-    }
+    };
+    let h = Sha256::digest(name.as_bytes());
+    format!("{base}-{}", hex::encode(&h[..4]))
 }
 
 /// `$XDG_DATA_HOME` if absolute, else `$HOME/.local/share`. Pure for testing.
@@ -132,7 +143,9 @@ impl Store {
         Ok(())
     }
 
-    /// Machine names that have a directory in the store, sorted.
+    /// Store names (as returned by [`sanitize`]) of machines that have a
+    /// `latest.cdx.json`, sorted. Every returned name is a valid argument to
+    /// the other methods.
     pub fn machines(&self) -> Result<Vec<String>> {
         let mut out = Vec::new();
         let rd = match std::fs::read_dir(&self.root) {
@@ -142,7 +155,7 @@ impl Store {
         };
         for e in rd {
             let e = io(&self.root, e)?;
-            if io(&e.path(), e.file_type())?.is_dir() {
+            if io(&e.path(), e.file_type())?.is_dir() && e.path().join(LATEST).is_file() {
                 if let Some(n) = e.file_name().to_str() {
                     out.push(n.to_string());
                 }
@@ -177,6 +190,17 @@ impl Store {
         }
         out.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
         Ok(out)
+    }
+
+    /// The snapshot of `machine` stamped `timestamp`, or `None`.
+    pub fn get(&self, machine: &str, timestamp: &str) -> Result<Option<Snapshot>> {
+        if !is_file_stamp(timestamp) {
+            return Ok(None);
+        }
+        Ok(self
+            .snapshots(machine)?
+            .into_iter()
+            .find(|s| s.timestamp == timestamp))
     }
 
     pub fn load(&self, snap: &Snapshot) -> Result<String> {
@@ -250,6 +274,44 @@ mod tests {
     }
 
     #[test]
+    fn get_round_trip() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::new(t.path());
+        let snap = s.save_at("m", "one", at(0)).unwrap();
+        s.save_at("m", "two", at(60)).unwrap();
+        let got = s.get("m", &snap.timestamp).unwrap().unwrap();
+        assert_eq!(s.load(&got).unwrap(), "one");
+        assert!(s.get("m", "20000101T000000Z").unwrap().is_none());
+        assert!(s.get("m", "garbage").unwrap().is_none());
+        assert!(s.get("other", &snap.timestamp).unwrap().is_none());
+    }
+
+    #[test]
+    fn machines_lists_only_dirs_with_latest() {
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::new(t.path());
+        s.save_at("web", "x", at(0)).unwrap();
+        std::fs::create_dir(t.path().join("stray")).unwrap();
+        assert_eq!(s.machines().unwrap(), vec!["web".to_string()]);
+    }
+
+    #[test]
+    fn sanitize_collisions_get_distinct_dirs() {
+        assert_eq!(sanitize("web-1"), "web-1");
+        let (a, b) = (sanitize("a/b"), sanitize("a_b"));
+        assert_ne!(a, b);
+        assert!(a.starts_with("a_b-"));
+        assert_eq!(sanitize(&a), a);
+        let t = tempfile::tempdir().unwrap();
+        let s = Store::new(t.path());
+        s.save_at("a/b", "1", at(0)).unwrap();
+        s.save_at("a_b", "2", at(0)).unwrap();
+        assert_eq!(s.machines().unwrap().len(), 2);
+        assert_eq!(s.load_latest("a/b").unwrap().as_deref(), Some("1"));
+        assert_eq!(s.load_latest("a_b").unwrap().as_deref(), Some("2"));
+    }
+
+    #[test]
     fn same_second_does_not_overwrite() {
         let t = tempfile::tempdir().unwrap();
         let s = Store::new(t.path());
@@ -262,9 +324,10 @@ mod tests {
 
     #[test]
     fn names_cannot_escape_the_root() {
-        assert_eq!(sanitize("../etc"), ".._etc");
-        assert_eq!(sanitize(".."), "_");
-        assert_eq!(sanitize("a/b c"), "a_b_c");
+        assert!(sanitize("../etc").starts_with(".._etc-"));
+        assert!(sanitize("..").starts_with("_-"));
+        assert!(sanitize("a/b c").starts_with("a_b_c-"));
+        assert!(!sanitize("../etc").contains('/'));
         let t = tempfile::tempdir().unwrap();
         let s = Store::new(t.path());
         let snap = s.save_at("../x", "b", at(0)).unwrap();

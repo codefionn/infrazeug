@@ -34,6 +34,14 @@ pub const SBOM_ENV: &str = "INFRAZEUG_SBOM";
 const MACHINE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// SBOM settings carried by `RunConfig` and the playbook bundle.
+///
+/// Precedence, highest first: CLI flags (`--no-sbom`, `--sbom-repo`,
+/// `INFRAZEUG_SBOM`; see [`SbomConfig::resolve`]), then values set on the
+/// playbook bundle, then values set on `RunConfig` (see [`SbomConfig::merge`]).
+/// Scalars (`repo_dir`, `keep`, `store_root`, `store_name`) take the first
+/// value that is set. `exclude` and `include_local` are unioned. `enabled` is
+/// switched off if either side disables it, so no layer can silently re-enable
+/// what another turned off.
 #[derive(Clone, Debug)]
 pub struct SbomConfig {
     /// Master switch (builder side). `--no-sbom` and `INFRAZEUG_SBOM=0` also disable.
@@ -44,8 +52,8 @@ pub struct SbomConfig {
     pub exclude: Vec<String>,
     /// Deterministic `<dir>/<machine>.cdx.json` copy for committing; never git-committed.
     pub repo_dir: Option<PathBuf>,
-    /// Snapshots kept per machine in the home store.
-    pub keep: usize,
+    /// Snapshots kept per machine in the home store; `None` means the default.
+    pub keep: Option<usize>,
     /// Home store namespace (the `RunConfig` name); `None` uses `infrazeug`.
     pub store_name: Option<String>,
     /// Overrides the home store root (tests, custom locations).
@@ -59,7 +67,7 @@ impl Default for SbomConfig {
             include_local: Vec::new(),
             exclude: Vec::new(),
             repo_dir: None,
-            keep: Store::DEFAULT_KEEP,
+            keep: None,
             store_name: None,
             store_root: None,
         }
@@ -73,7 +81,7 @@ impl SbomConfig {
     }
 
     pub fn keep(mut self, keep: usize) -> Self {
-        self.keep = keep.max(1);
+        self.keep = Some(keep.max(1));
         self
     }
 
@@ -94,6 +102,27 @@ impl SbomConfig {
 
     pub fn store_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.store_root = Some(root.into());
+        self
+    }
+
+    /// Combine `self` (the higher-precedence layer, normally the bundle) with
+    /// `lower` (normally `RunConfig`). See the type docs for the rule.
+    pub fn merge(mut self, lower: &SbomConfig) -> SbomConfig {
+        self.enabled &= lower.enabled;
+        for n in &lower.include_local {
+            if !self.include_local.contains(n) {
+                self.include_local.push(n.clone());
+            }
+        }
+        for n in &lower.exclude {
+            if !self.exclude.contains(n) {
+                self.exclude.push(n.clone());
+            }
+        }
+        self.repo_dir = self.repo_dir.or_else(|| lower.repo_dir.clone());
+        self.keep = self.keep.or(lower.keep);
+        self.store_name = self.store_name.or_else(|| lower.store_name.clone());
+        self.store_root = self.store_root.or_else(|| lower.store_root.clone());
         self
     }
 
@@ -119,7 +148,7 @@ impl SbomConfig {
             Some(root) => Store::new(root),
             None => Store::home(self.store_name.as_deref().unwrap_or("infrazeug"))?,
         };
-        Ok(store.with_keep(self.keep))
+        Ok(store.with_keep(self.keep.unwrap_or(Store::DEFAULT_KEEP)))
     }
 
     fn eligible(&self, m: &Machine) -> bool {
@@ -363,10 +392,14 @@ fn ctx_from_op(op: &ShellOp, out: &mut BTreeSet<KubeCtx>) {
             if let Some(c) = ctx_from_tokens(argv) {
                 out.insert(c);
             }
-            // `sh -c '<helm ...> ...'` as built by the helm/kubectl crates.
-            if argv.len() >= 3 && argv[0] == "sh" && argv[1].starts_with('-') {
-                if let Some(c) = ctx_from_tokens(&shell_tokens(&argv[2])) {
-                    out.insert(c);
+            // `sh -c '<helm ...> ...'` as built by the helm/kubectl crates:
+            // every command segment is checked on its own.
+            let sh = matches!(argv.first().map(String::as_str), Some("sh" | "bash"));
+            if argv.len() >= 3 && sh && argv[1].starts_with('-') {
+                for seg in shell_segments(&argv[2]) {
+                    if let Some(c) = ctx_from_tokens(&seg) {
+                        out.insert(c);
+                    }
                 }
             }
         }
@@ -375,24 +408,76 @@ fn ctx_from_op(op: &ShellOp, out: &mut BTreeSet<KubeCtx>) {
     }
 }
 
-/// Find `helm` / `kubectl` / `k3s kubectl` in a token list and keep its
-/// `--kubeconfig` / `--context` flags (namespace is dropped: we list `-A`).
-fn ctx_from_tokens(tokens: &[String]) -> Option<KubeCtx> {
-    let start = tokens.iter().position(|t| t == "helm" || t == "kubectl")?;
-    let is_helm = tokens[start] == "helm";
-    let mut prefix = Vec::new();
-    if !is_helm && start > 0 && tokens[start - 1] == "k3s" {
-        prefix.push("k3s".to_string());
-    }
-    prefix.push(tokens[start].clone());
-    let mut i = start + 1;
-    while i + 1 < tokens.len() && matches!(tokens[i].as_str(), "--kubeconfig" | "--context" | "-n")
-    {
-        if tokens[i] != "-n" {
-            prefix.push(tokens[i].clone());
-            prefix.push(tokens[i + 1].clone());
+/// Flags that take no value, so the next token is not their argument.
+const BOOL_FLAGS: &[&str] = &[
+    "--insecure-skip-tls-verify",
+    "--debug",
+    "--disable-compression",
+    "--burst-limit-none",
+];
+
+/// Skip launch wrappers (`sudo`, `env VAR=x`, leading `VAR=x`, `exec`, ...)
+/// and return the index of the program word.
+fn program_index(tokens: &[String]) -> usize {
+    let is_assign = |t: &str| {
+        t.split_once('=').is_some_and(|(k, _)| {
+            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        let t = tokens[i].as_str();
+        match t {
+            "sudo" | "env" | "exec" | "command" | "nohup" => {
+                i += 1;
+                // Wrapper flags such as `sudo -E` or `env -i`.
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    i += 1;
+                }
+            }
+            _ if is_assign(t) => i += 1,
+            _ => break,
         }
-        i += 2;
+    }
+    i
+}
+
+/// Read a helm/kubectl command prefix when the *executed program* of this
+/// command is `helm`, `kubectl` or `k3s kubectl`. Every global flag between
+/// the program and its subcommand is kept (`--kubeconfig`, `--context`,
+/// `--server`, `--token-file`, `--insecure-skip-tls-verify`, ...), except the
+/// namespace selectors, because collection lists all namespaces.
+fn ctx_from_tokens(tokens: &[String]) -> Option<KubeCtx> {
+    let mut i = program_index(tokens);
+    let base = |t: &str| t.rsplit('/').next().unwrap_or(t).to_string();
+    let first = base(tokens.get(i)?);
+    let mut prefix = Vec::new();
+    let is_helm = match first.as_str() {
+        "helm" => true,
+        "kubectl" => false,
+        "k3s" if tokens.get(i + 1).map(String::as_str) == Some("kubectl") => {
+            prefix.push("k3s".to_string());
+            i += 1;
+            false
+        }
+        _ => return None,
+    };
+    prefix.push(tokens[i].clone());
+    i += 1;
+    while i < tokens.len() && tokens[i].starts_with('-') {
+        let flag = tokens[i].as_str();
+        let (name, inline) = match flag.split_once('=') {
+            Some((n, _)) => (n, true),
+            None => (flag, false),
+        };
+        let takes_value =
+            !inline && !BOOL_FLAGS.contains(&name) && !matches!(name, "-A" | "--all-namespaces");
+        let width = if takes_value { 2 } else { 1 };
+        let dropped = matches!(name, "-n" | "--namespace" | "-A" | "--all-namespaces");
+        if !dropped {
+            prefix.extend(tokens[i..(i + width).min(tokens.len())].iter().cloned());
+        }
+        i += width;
     }
     Some(if is_helm {
         KubeCtx::Helm(prefix)
@@ -401,35 +486,63 @@ fn ctx_from_tokens(tokens: &[String]) -> Option<KubeCtx> {
     })
 }
 
-/// Split a script on whitespace, honouring the single-quote escaping used by
-/// `infrazeug_k8s::shell_escape`. Good enough to read back a command prefix.
-fn shell_tokens(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
+/// Split a script into commands (on unquoted `;`, `&&`, `||`, `|`, `&` and
+/// newlines), each split into words. Honours single and double quotes, which
+/// is enough to read back a command prefix; it is not a shell parser.
+fn shell_segments(s: &str) -> Vec<Vec<String>> {
+    let mut segs: Vec<Vec<String>> = Vec::new();
+    let mut words: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut has = false;
-    let mut quoted = false;
-    for ch in s.chars() {
-        match ch {
-            '\'' => {
-                quoted = !quoted;
-                has = true;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    macro_rules! word {
+        () => {
+            if has {
+                words.push(std::mem::take(&mut cur));
+                has = false;
             }
-            c if c.is_whitespace() && !quoted => {
-                if has {
-                    out.push(std::mem::take(&mut cur));
-                    has = false;
+        };
+    }
+    while let Some(ch) = chars.next() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
                 }
             }
-            c => {
+            (Some(_), c) => cur.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                has = true;
+            }
+            (None, '\\') => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                    has = true;
+                }
+            }
+            (None, ';' | '|' | '&' | '\n') => {
+                word!();
+                if !words.is_empty() {
+                    segs.push(std::mem::take(&mut words));
+                }
+            }
+            (None, c) if c.is_whitespace() => word!(),
+            (None, c) => {
                 cur.push(c);
                 has = true;
             }
         }
     }
     if has {
-        out.push(cur);
+        words.push(cur);
     }
-    out
+    if !words.is_empty() {
+        segs.push(words);
+    }
+    segs
 }
 
 #[cfg(test)]
@@ -437,7 +550,7 @@ mod tests {
     use super::*;
 
     fn t(s: &str) -> Vec<String> {
-        shell_tokens(s)
+        shell_segments(s).into_iter().next().unwrap_or_default()
     }
 
     #[test]
@@ -459,6 +572,28 @@ mod tests {
     }
 
     #[test]
+    fn merge_precedence() {
+        let bundle = SbomConfig::default().repo_dir("b").exclude("x");
+        let run = SbomConfig::default()
+            .repo_dir("r")
+            .keep(3)
+            .exclude("y")
+            .exclude("x");
+        let m = bundle.merge(&run);
+        assert_eq!(
+            m.repo_dir,
+            Some(PathBuf::from("b")),
+            "bundle beats RunConfig"
+        );
+        assert_eq!(m.keep, Some(3), "unset bundle field filled from RunConfig");
+        assert_eq!(m.exclude, vec!["x".to_string(), "y".to_string()]);
+        let off = SbomConfig::default().merge(&SbomConfig::default().disabled());
+        assert!(!off.enabled);
+        let bundle_keep = SbomConfig::default().keep(7).merge(&run);
+        assert_eq!(bundle_keep.keep, Some(7));
+    }
+
+    #[test]
     fn context_from_argv_and_script() {
         let argv = t("k3s kubectl --kubeconfig /a/b --context prod -n ns get pods");
         assert_eq!(
@@ -468,8 +603,10 @@ mod tests {
             )))
         );
         let script = t("set -e; helm --kubeconfig '/p q/c' repo update");
+        assert_eq!(ctx_from_tokens(&script), None);
+        let segs = shell_segments("set -e; helm --kubeconfig '/p q/c' repo update");
         assert_eq!(
-            ctx_from_tokens(&script),
+            ctx_from_tokens(&segs[1]),
             Some(KubeCtx::Helm(vec![
                 "helm".into(),
                 "--kubeconfig".into(),
@@ -477,5 +614,61 @@ mod tests {
             ]))
         );
         assert_eq!(ctx_from_tokens(&t("ls -la")), None);
+    }
+
+    #[test]
+    fn helm_as_argument_is_not_a_cluster_node() {
+        assert_eq!(ctx_from_tokens(&t("apt-get install -y helm")), None);
+        assert_eq!(ctx_from_tokens(&t("echo kubectl")), None);
+        let mut out = BTreeSet::new();
+        ctx_from_op(
+            &ShellOp::run(vec![
+                "sh".into(),
+                "-c".into(),
+                "apt-get install -y helm".into(),
+            ]),
+            &mut out,
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn all_global_flags_are_kept() {
+        let c = ctx_from_tokens(&t(
+            "k3s kubectl --kubeconfig X --server Y --insecure-skip-tls-verify --token-file=/t -n ns apply -f a",
+        ));
+        assert_eq!(
+            c,
+            Some(KubeCtx::Kubectl(t(
+                "k3s kubectl --kubeconfig X --server Y --insecure-skip-tls-verify --token-file=/t"
+            )))
+        );
+        let c = ctx_from_tokens(&t("kubectl --namespace=ns -A --context=c get pods"));
+        assert_eq!(c, Some(KubeCtx::Kubectl(t("kubectl --context=c"))));
+    }
+
+    #[test]
+    fn wrappers_and_segments() {
+        let expect = Some(KubeCtx::Helm(vec!["helm".into()]));
+        assert_eq!(ctx_from_tokens(&t("sudo helm list")), expect);
+        assert_eq!(ctx_from_tokens(&t("sudo -E env A=1 helm list")), expect);
+        assert_eq!(ctx_from_tokens(&t("A=1 helm list")), expect);
+        let mut out = BTreeSet::new();
+        ctx_from_op(
+            &ShellOp::run(vec![
+                "sh".into(),
+                "-c".into(),
+                "apt-get install -y helm && helm --kube-context \"a b\" upgrade x".into(),
+            ]),
+            &mut out,
+        );
+        assert_eq!(
+            out.into_iter().collect::<Vec<_>>(),
+            vec![KubeCtx::Helm(vec![
+                "helm".into(),
+                "--kube-context".into(),
+                "a b".into()
+            ])]
+        );
     }
 }

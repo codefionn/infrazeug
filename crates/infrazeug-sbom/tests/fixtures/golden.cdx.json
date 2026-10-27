@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:61970164-885b-5baa-90e7-cfc7fcc3320d",
+  "serialNumber": "urn:uuid:131335b9-f74c-5315-b5aa-cdd5b5fa2eb6",
   "version": 1,
   "metadata": {
     "tools": {
@@ -72,10 +72,10 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:deb/debian/tzdata@2024a-0%2Bdeb12u1?arch=all&distro=debian-12&epoch=2",
+      "bom-ref": "pkg:deb/debian/tzdata@2%3A2024a-0%2Bdeb12u1?arch=all&distro=debian-12",
       "name": "tzdata",
       "version": "2:2024a-0+deb12u1",
-      "purl": "pkg:deb/debian/tzdata@2024a-0%2Bdeb12u1?arch=all&distro=debian-12&epoch=2",
+      "purl": "pkg:deb/debian/tzdata@2%3A2024a-0%2Bdeb12u1?arch=all&distro=debian-12",
       "properties": [
         {
           "name": "infrazeug:arch",
@@ -88,7 +88,7 @@
       "bom-ref": "helm:monitoring/prom",
       "name": "kube-prometheus-stack",
       "version": "58.2.1",
-      "purl": "pkg:helm/kube-prometheus-stack@58.2.1",
+      "purl": "pkg:helm/kube-prometheus-stack/kube-prometheus-stack@58.2.1",
       "properties": [
         {
           "name": "infrazeug:helm:namespace",
@@ -105,7 +105,7 @@
       "bom-ref": "helm:default/web",
       "name": "nginx",
       "version": "15.1.0",
-      "purl": "pkg:helm/nginx@15.1.0",
+      "purl": "pkg:helm/nginx/nginx@15.1.0",
       "properties": [
         {
           "name": "infrazeug:helm:app-version",

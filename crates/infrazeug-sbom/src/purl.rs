@@ -47,8 +47,9 @@ pub fn build(
     out
 }
 
-/// purl for an OS package. `version` excludes the epoch, which becomes a
-/// qualifier as the purl spec asks.
+/// purl for an OS package. `version` excludes the epoch. For dpkg the epoch
+/// is part of the purl version (`epoch:version`, with `:` percent-encoded);
+/// for other managers (rpm) it is the `epoch` qualifier.
 pub fn os_package(
     pm: PackageManager,
     distro: Option<&Distro>,
@@ -58,6 +59,15 @@ pub fn os_package(
     epoch: Option<&str>,
 ) -> String {
     let distro_q = distro.map(Distro::qualifier).unwrap_or_default();
+    let dpkg = matches!(pm, PackageManager::Dpkg);
+    let full;
+    let (version, epoch) = match epoch.filter(|_| dpkg) {
+        Some(e) => {
+            full = format!("{e}:{version}");
+            (full.as_str(), None)
+        }
+        None => (version, epoch),
+    };
     build(
         pm.purl_type(),
         distro.map(|d| d.id.as_str()),
@@ -81,6 +91,31 @@ mod tests {
             version_id: Some("12".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn dpkg_epoch_is_in_version_rpm_keeps_qualifier() {
+        let d = os_package(
+            PackageManager::Dpkg,
+            Some(&debian()),
+            "tzdata",
+            "2024a-0+deb12u1",
+            Some("all"),
+            Some("2"),
+        );
+        assert_eq!(
+            d,
+            "pkg:deb/debian/tzdata@2%3A2024a-0%2Bdeb12u1?arch=all&distro=debian-12"
+        );
+        let r = os_package(
+            PackageManager::Rpm,
+            None,
+            "bash",
+            "5.1",
+            Some("x86_64"),
+            Some("1"),
+        );
+        assert!(r.contains("epoch=1") && r.contains("@5.1"), "{r}");
     }
 
     #[test]

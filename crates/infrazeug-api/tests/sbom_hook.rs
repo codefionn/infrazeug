@@ -140,8 +140,9 @@ async fn hook_switches_and_outputs() {
     let root4 = tempfile::tempdir().unwrap();
     std::fs::remove_file(tools.path().join("kubectl")).unwrap();
     let b = local_bundle(vec!["true", "kubectl"]).with_sbom(sbom.clone().store_root(root4.path()));
-    // `true kubectl` is not a kubectl node, and kubectl is gone: nothing to collect on
-    // distros without a supported package manager, a warning otherwise.
+    // `true kubectl` is not a kubectl node (kubectl is only an argument), so the
+    // cluster side is never queried. Warnings are not visible through
+    // `apply_bundle`; they are asserted in the executor-level tests below.
     let r = apply(&b, ApplyOptions::default()).await;
     assert!(r.is_ok(), "apply must succeed despite collection trouble");
 
@@ -241,4 +242,98 @@ async fn one_failing_host_does_not_block_others() {
     let body = std::fs::read_to_string(root.path().join("good/latest.cdx.json")).unwrap();
     assert!(body.contains("pkg:deb/debian/openssl@3.0.11-1?arch=amd64&distro=debian-12"));
     assert!(!root.path().join("bad").exists());
+}
+
+/// Records every argv; answers like [`FakeExec`] but `kubectl` fails.
+struct RecExec {
+    seen: std::sync::Mutex<Vec<Vec<String>>>,
+}
+
+#[async_trait]
+impl OpExecutor for RecExec {
+    async fn execute(&self, id: MachineId, op: &ShellOp) -> ShellResult<ExecOutput> {
+        if let ShellOp::Run { argv, .. } = op {
+            if argv[0] == "kubectl" || argv[0] == "k3s" || argv[0] == "helm" {
+                self.seen.lock().unwrap().push(argv.clone());
+                return Ok(ExecOutput {
+                    exit_code: 1,
+                    stdout: Vec::new(),
+                    stderr: b"connection refused".to_vec(),
+                });
+            }
+        }
+        FakeExec { broken: vec![] }.execute(id, op).await
+    }
+}
+
+fn hook_inputs(nodes: Vec<Vec<&str>>) -> (Infra, RunReport) {
+    let m = container("host");
+    let mut b = InfraBuilder::new().machine(m.clone()).unwrap();
+    let mut report = RunReport::default();
+    for argv in nodes {
+        let nid = NodeId(Uuid::new_v4());
+        let node = infrazeug_core::infra::shell_node(
+            nid,
+            "step",
+            ShellOp::run(argv.into_iter().map(String::from).collect()),
+            Targets::Machine(m.id),
+        );
+        b = b.node(node).unwrap();
+        report.entries.push(infrazeug_core::report::RunReportEntry {
+            node_id: nid,
+            node_name: "n".into(),
+            machine_id: m.id,
+            status: NodeStatus::Changed,
+            duration: Default::default(),
+            message: None,
+        });
+    }
+    (b.build().infra, report)
+}
+
+#[tokio::test]
+async fn helm_install_is_not_a_cluster_node_but_real_kubectl_is() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = SbomConfig::default().store_root(root.path());
+
+    let (infra, report) = hook_inputs(vec![vec!["apt-get", "install", "-y", "helm"]]);
+    let exec = RecExec {
+        seen: Default::default(),
+    };
+    let (stored, warnings) = run_hook_warnings(&infra, &report, &exec, &cfg).await;
+    assert_eq!(stored, ["host"]);
+    assert!(exec.seen.lock().unwrap().is_empty(), "no cluster query");
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let (infra, report) = hook_inputs(vec![vec![
+        "k3s",
+        "kubectl",
+        "--kubeconfig",
+        "/k/c",
+        "--server",
+        "https://s:6443",
+        "-n",
+        "x",
+        "apply",
+        "-f",
+        "a.yaml",
+    ]]);
+    let exec = RecExec {
+        seen: Default::default(),
+    };
+    let (_, warnings) = run_hook_warnings(&infra, &report, &exec, &cfg).await;
+    let seen = exec.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let cmd = seen[0].join(" ");
+    assert!(
+        cmd.starts_with("k3s kubectl --kubeconfig /k/c --server https://s:6443 "),
+        "{cmd}"
+    );
+    assert!(!cmd.contains("-n x"), "{cmd}");
+    assert!(
+        warnings
+            .iter()
+            .any(|(m, w)| m == "host" && w.contains("kubectl get pods failed")),
+        "{warnings:?}"
+    );
 }

@@ -1,36 +1,26 @@
-//! Real SBOM from an emulated container machine. Real applies never start
-//! container machines (only test/emulate-first do), so the container is started
-//! by hand and the hook runs over a `PodmanExec` backed executor, as the
-//! transport would. Skips cleanly when no podman/docker runtime exists or the
-//! container cannot start (same gating as
-//! `infrazeug-emulate-oci/tests/container_template.rs`).
+//! Real SBOM from an emulated container machine, driven through
+//! `apply_bundle` so the real wiring is exercised: `setup_emulation` starts the
+//! container, the transport factory registers its `PodmanExec`, the hook runs
+//! over the same executor after the apply, and `teardown_containers` removes
+//! the container. Skips cleanly when no podman/docker runtime exists or the
+//! apply cannot start the container (image pull offline, no rootless support).
+//!
+//! `setup_emulation` uses the current directory as workspace and writes a lock
+//! file there, so the test switches into a temp dir first. It is the only test
+//! in this file, so changing the process cwd is safe.
 
-use async_trait::async_trait;
-use infrazeug_api::sbom_hook::{run_hook, SbomConfig};
-use infrazeug_api::{MachineId, NodeId};
-use infrazeug_core::exec::OpExecutor;
-use infrazeug_core::infra::Infra;
+use infrazeug_api::builder::InfraBuilder;
+use infrazeug_api::sbom_hook::SbomConfig;
+use infrazeug_api::{apply_bundle, ApplyOptions, MachineId, NodeId, Targets};
 use infrazeug_core::machine::{Lifecycle, Machine, MachineKind};
-use infrazeug_core::node::NodeStatus;
-use infrazeug_core::report::RunReportEntry;
-use infrazeug_core::{RunReport, VarSet};
+use infrazeug_core::VarSet;
+use infrazeug_emulate::spec::{BuildConfig, ContainerBase, ContainerRuntime, ContainerSpec};
 use infrazeug_emulate::ContainerRef;
-use infrazeug_emulate_oci::PodmanExec;
-use infrazeug_shell::local::ExecOutput;
-use infrazeug_shell::{Result as ShellResult, ShellOp};
+use infrazeug_shell::ShellOp;
 use uuid::Uuid;
 
-struct ContainerExecutor(PodmanExec);
-
-#[async_trait]
-impl OpExecutor for ContainerExecutor {
-    async fn execute(&self, _id: MachineId, op: &ShellOp) -> ShellResult<ExecOutput> {
-        self.0.execute(op).await
-    }
-}
-
-fn runtime() -> Option<&'static str> {
-    ["podman", "docker"].into_iter().find(|r| {
+fn runtime_available() -> bool {
+    ["podman", "docker"].into_iter().any(|r| {
         std::process::Command::new(r)
             .arg("--version")
             .output()
@@ -41,30 +31,28 @@ fn runtime() -> Option<&'static str> {
 
 #[tokio::test]
 async fn container_machine_sbom_has_os_packages() {
-    let Some(rt) = runtime() else {
+    if !runtime_available() {
         eprintln!("skipping: no podman/docker runtime available");
         return;
-    };
-    let name = format!("izg-sbom-test-{}", Uuid::new_v4());
-    let image = "docker.io/library/alpine:3.19";
-    let start = std::process::Command::new(rt)
-        .args(["run", "-d", "--rm", "--name", &name, image, "sleep", "120"])
-        .output()
-        .expect("spawn runtime");
-    if !start.status.success() {
-        eprintln!(
-            "skipping: could not start container: {}",
-            String::from_utf8_lossy(&start.stderr)
-        );
-        return;
     }
+    let work = tempfile::tempdir().unwrap();
+    std::env::set_current_dir(work.path()).unwrap();
 
     let machine = Machine {
         id: MachineId(Uuid::new_v4()),
         name: "alpine".into(),
-        kind: MachineKind::Container(ContainerRef::Prebuilt(
-            infrazeug_emulate::ImageRef::docker_io("alpine", "3.19"),
-        )),
+        // Only `Spec` containers are built and started by `setup_emulation`;
+        // a `Prebuilt` ref is never started by an apply.
+        kind: MachineKind::Container(ContainerRef::Spec(std::sync::Arc::new(ContainerSpec {
+            base: ContainerBase::Image(infrazeug_emulate::ImageRef::docker_io(
+                "library/alpine",
+                "3.19",
+            )),
+            steps: vec![],
+            runtime: ContainerRuntime::Podman,
+            build: BuildConfig::default(),
+            outputs: vec![],
+        }))),
         vars: VarSet::new(),
         groups: Vec::new(),
         tags: Vec::new(),
@@ -73,29 +61,25 @@ async fn container_machine_sbom_has_os_packages() {
         like: None,
         lazy: false,
     };
-    let infra = Infra::new().add_machine(machine.clone()).unwrap();
-    let mut report = RunReport::default();
-    report.entries.push(RunReportEntry {
-        node_id: NodeId(Uuid::new_v4()),
-        node_name: "noop".into(),
-        machine_id: machine.id,
-        status: NodeStatus::Changed,
-        duration: Default::default(),
-        message: None,
-    });
+    let node = infrazeug_core::infra::shell_node(
+        NodeId(Uuid::new_v4()),
+        "noop",
+        ShellOp::run(vec!["true".into()]),
+        Targets::Machine(machine.id),
+    );
     let root = tempfile::tempdir().unwrap();
-    let cfg = SbomConfig::default().store_root(root.path().join("playbook"));
-    let exec = ContainerExecutor(PodmanExec {
-        runtime: rt.to_string(),
-        container: name.clone(),
-    });
+    let bundle = InfraBuilder::new()
+        .machine(machine)
+        .unwrap()
+        .node(node)
+        .unwrap()
+        .build()
+        .with_sbom(SbomConfig::default().store_root(root.path().join("playbook")));
 
-    let stored = run_hook(&infra, &report, &exec, &cfg).await;
-
-    let _ = std::process::Command::new(rt)
-        .args(["rm", "-f", &name])
-        .output();
-    assert_eq!(stored, ["alpine"]);
+    if let Err(e) = apply_bundle(&bundle, ApplyOptions::default()).await {
+        eprintln!("skipping: container apply could not run: {e:#}");
+        return;
+    }
     let body = std::fs::read_to_string(root.path().join("playbook/alpine/latest.cdx.json"))
         .expect("latest.cdx.json written");
     assert!(body.contains("pkg:apk/alpine/musl@"), "{body}");

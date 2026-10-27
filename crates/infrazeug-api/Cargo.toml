@@ -22,7 +22,7 @@ infrazeug-core = { workspace = true }
 infrazeug-native = { workspace = true }
 infrazeug-mcp = { workspace = true }
 infrazeug-pull = { workspace = true }
-infrazeug-sbom = { path = "../infrazeug-sbom" }
+infrazeug-sbom = { workspace = true }
 infrazeug-secrets = { workspace = true }
 infrazeug-shell = { workspace = true }
 infrazeug-templates = { workspace = true }

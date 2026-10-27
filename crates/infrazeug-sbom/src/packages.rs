@@ -181,7 +181,7 @@ mod tests {
         assert_eq!(tz.version.as_deref(), Some("2:2024a-0+deb12u1"));
         assert_eq!(
             tz.purl,
-            "pkg:deb/debian/tzdata@2024a-0%2Bdeb12u1?arch=all&distro=debian-12&epoch=2"
+            "pkg:deb/debian/tzdata@2%3A2024a-0%2Bdeb12u1?arch=all&distro=debian-12"
         );
     }
 
