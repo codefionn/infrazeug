@@ -158,6 +158,8 @@ struct Pod {
 struct PodMeta {
     #[serde(default)]
     namespace: String,
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -199,6 +201,41 @@ struct ContainerStatus {
     image_id: String,
 }
 
+/// Distinct (image ref, digest) pairs of a pod's containers. Init and
+/// ephemeral containers count. The digest comes from the status `imageID`,
+/// else from an `@sha256:` in the image ref.
+fn pod_images(pod: &Pod) -> Vec<(String, Option<String>)> {
+    let specs = pod
+        .spec
+        .containers
+        .iter()
+        .chain(&pod.spec.init_containers)
+        .chain(&pod.spec.ephemeral_containers);
+    let statuses: Vec<&ContainerStatus> = pod
+        .status
+        .container_statuses
+        .iter()
+        .chain(&pod.status.init_container_statuses)
+        .chain(&pod.status.ephemeral_container_statuses)
+        .collect();
+    let mut out = Vec::new();
+    for c in specs {
+        if c.image.is_empty() {
+            continue;
+        }
+        let digest = statuses
+            .iter()
+            .find(|s| s.name == c.name)
+            .and_then(|s| extract_digest(&s.image_id))
+            .or_else(|| extract_digest(&c.image));
+        let key = (c.image.clone(), digest);
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
+}
+
 /// Parse `kubectl get pods -A -o json` into one component per distinct
 /// (image ref, digest). Init and ephemeral containers count. The digest comes
 /// from the status `imageID`, else from an `@sha256:` in the image ref, else
@@ -210,30 +247,9 @@ pub fn parse_pods(json: &str) -> Result<Vec<Component>> {
     })?;
     // (image, digest) -> namespaces
     let mut seen: BTreeMap<(String, Option<String>), BTreeSet<String>> = BTreeMap::new();
-    for pod in list.items {
-        let specs = pod
-            .spec
-            .containers
-            .iter()
-            .chain(&pod.spec.init_containers)
-            .chain(&pod.spec.ephemeral_containers);
-        let statuses: Vec<&ContainerStatus> = pod
-            .status
-            .container_statuses
-            .iter()
-            .chain(&pod.status.init_container_statuses)
-            .chain(&pod.status.ephemeral_container_statuses)
-            .collect();
-        for c in specs {
-            if c.image.is_empty() {
-                continue;
-            }
-            let digest = statuses
-                .iter()
-                .find(|s| s.name == c.name)
-                .and_then(|s| extract_digest(&s.image_id))
-                .or_else(|| extract_digest(&c.image));
-            seen.entry((c.image.clone(), digest))
+    for pod in &list.items {
+        for key in pod_images(pod) {
+            seen.entry(key)
                 .or_default()
                 .insert(pod.metadata.namespace.clone());
         }
@@ -242,6 +258,86 @@ pub fn parse_pods(json: &str) -> Result<Vec<Component>> {
         .into_iter()
         .map(|((image, digest), namespaces)| image_component(&image, digest, namespaces))
         .collect())
+}
+
+/// A pod that looks helm managed uses an image: the pod's namespace and the
+/// `app.kubernetes.io/instance` label (the release name).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelmHint {
+    /// purl of the image component [`parse_pods`] builds for this image.
+    pub image_purl: String,
+    pub namespace: String,
+    pub release: String,
+}
+
+/// Pods with an `app.kubernetes.io/instance` label and either a
+/// `helm.sh/chart` label or `app.kubernetes.io/managed-by=Helm`, one hint per
+/// image of the pod. Match them to releases with [`attribute_helm`].
+pub fn pod_helm_hints(json: &str) -> Result<Vec<HelmHint>> {
+    let list: PodList = serde_json::from_str(json).map_err(|source| Error::Json {
+        what: "kubectl get pods",
+        source,
+    })?;
+    let mut out = Vec::new();
+    for pod in &list.items {
+        let l = &pod.metadata.labels;
+        let helm = l.contains_key("helm.sh/chart")
+            || l.get("app.kubernetes.io/managed-by").map(String::as_str) == Some("Helm");
+        let Some(release) = l
+            .get("app.kubernetes.io/instance")
+            .filter(|r| !r.is_empty())
+        else {
+            continue;
+        };
+        if !helm {
+            continue;
+        }
+        for (image, digest) in pod_images(pod) {
+            let hint = HelmHint {
+                image_purl: image_component(&image, digest, BTreeSet::new()).purl,
+                namespace: pod.metadata.namespace.clone(),
+                release: release.clone(),
+            };
+            if !out.contains(&hint) {
+                out.push(hint);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Set `infrazeug:helm-release` (`<namespace>/<release>`, comma separated
+/// when several) on each image component a hint points at, if `releases` (the
+/// components of [`parse_helm_list`]) has that release in that namespace.
+pub fn attribute_helm(images: &mut [Component], hints: &[HelmHint], releases: &[Component]) {
+    use crate::model::PROP_HELM_RELEASE;
+    let known: BTreeSet<(&str, &str)> = releases
+        .iter()
+        .filter(|r| r.kind == ComponentKind::HelmChart)
+        .filter_map(|r| {
+            Some((
+                r.properties.get("infrazeug:helm:namespace")?.as_str(),
+                r.properties.get("infrazeug:helm:release")?.as_str(),
+            ))
+        })
+        .collect();
+    for img in images
+        .iter_mut()
+        .filter(|c| c.kind == ComponentKind::ContainerImage)
+    {
+        let found: BTreeSet<String> = hints
+            .iter()
+            .filter(|h| h.image_purl == img.purl)
+            .filter(|h| known.contains(&(h.namespace.as_str(), h.release.as_str())))
+            .map(|h| format!("{}/{}", h.namespace, h.release))
+            .collect();
+        if !found.is_empty() {
+            img.properties.insert(
+                PROP_HELM_RELEASE.to_string(),
+                found.into_iter().collect::<Vec<_>>().join(","),
+            );
+        }
+    }
 }
 
 fn image_component(image: &str, digest: Option<String>, namespaces: BTreeSet<String>) -> Component {
@@ -380,6 +476,52 @@ mod tests {
             "pkg:oci/busybox?repository_url=docker.io/library/busybox&tag=latest"
         );
         assert_eq!(c.len(), 4);
+    }
+
+    const PODS_WITH_LABELS: &str = r#"{"items":[
+      {"metadata":{"namespace":"web","labels":{"app.kubernetes.io/instance":"shop","helm.sh/chart":"shop-1.2.3"}},
+       "spec":{"containers":[{"name":"a","image":"nginx:1.25"}]}},
+      {"metadata":{"namespace":"web","labels":{"app.kubernetes.io/instance":"hand","app":"x"}},
+       "spec":{"containers":[{"name":"a","image":"redis:7"}]}},
+      {"metadata":{"namespace":"ops","labels":{"app.kubernetes.io/instance":"ghost","app.kubernetes.io/managed-by":"Helm"}},
+       "spec":{"containers":[{"name":"a","image":"busybox:1"}]}},
+      {"metadata":{"namespace":"web"},"spec":{"containers":[{"name":"a","image":"nginx:1.25"}]}}
+    ]}"#;
+
+    fn release(name: &str, ns: &str) -> Component {
+        let json = format!(
+            r#"[{{"name":"{name}","namespace":"{ns}","chart":"shop-1.2.3","app_version":"1"}}]"#
+        );
+        parse_helm_list(&json).unwrap().remove(0)
+    }
+
+    #[test]
+    fn pod_labels_attribute_images_to_helm_releases() {
+        let mut images = parse_pods(PODS_WITH_LABELS).unwrap();
+        let hints = pod_helm_hints(PODS_WITH_LABELS).unwrap();
+        // redis has an instance label but nothing marks it as helm managed.
+        assert_eq!(hints.len(), 2);
+        let releases = [release("shop", "web"), release("other", "web")];
+        attribute_helm(&mut images, &hints, &releases);
+        let prop = |n: &str| {
+            images
+                .iter()
+                .find(|c| c.name.ends_with(n))
+                .and_then(|c| c.properties.get("infrazeug:helm-release").cloned())
+        };
+        assert_eq!(prop("nginx").as_deref(), Some("web/shop"));
+        assert_eq!(prop("redis"), None);
+        // `ghost` is not in `helm list`, so busybox stays unattributed.
+        assert_eq!(prop("busybox"), None);
+    }
+
+    #[test]
+    fn labels_do_not_change_pod_components() {
+        // The golden fixture has no labels; parsing must be unaffected.
+        let plain = parse_pods(include_str!("../tests/fixtures/kubectl-pods.json")).unwrap();
+        assert!(plain
+            .iter()
+            .all(|c| !c.properties.contains_key("infrazeug:helm-release")));
     }
 
     #[test]

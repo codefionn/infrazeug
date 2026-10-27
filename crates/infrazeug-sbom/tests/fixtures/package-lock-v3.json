@@ -1,0 +1,11 @@
+{
+  "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+  "packages": {
+    "": {"name": "app", "version": "1.0.0"},
+    "node_modules/express": {"version": "4.18.2"},
+    "node_modules/@babel/core": {"version": "7.23.0", "dev": true},
+    "node_modules/express/node_modules/qs": {"version": "6.11.0"},
+    "node_modules/mylink": {"resolved": "packages/mylink", "link": true},
+    "node_modules/alias": {"name": "real-name", "version": "2.0.0"}
+  }
+}

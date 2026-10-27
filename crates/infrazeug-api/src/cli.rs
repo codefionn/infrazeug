@@ -175,6 +175,18 @@ impl RunConfig {
         self
     }
 
+    /// Scan the contents of container images on cluster nodes (on by default).
+    pub fn sbom_scan_images(mut self, on: bool) -> Self {
+        self.sbom = self.sbom.sbom_scan_images(on);
+        self
+    }
+
+    /// Uncached image digests scanned per apply (default 50).
+    pub fn sbom_image_scan_limit(mut self, n: usize) -> Self {
+        self.sbom = self.sbom.sbom_image_scan_limit(n);
+        self
+    }
+
     /// Turn the post-apply SBOM off for this binary.
     pub fn no_sbom(mut self) -> Self {
         self.sbom = self.sbom.disabled();

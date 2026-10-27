@@ -12,6 +12,11 @@
 //! A probe only runs if its program exists (`command -v`); a missing program
 //! is silent, a failing one is a warning and the component is left out.
 //!
+//! On a machine with a kubectl node, every container image the pods use is
+//! also scanned on that node (see [`SbomConfig::sbom_scan_images`]): a
+//! read-only containerd mount, no registry pulls. Its packages become child
+//! components of the image. One failing image is one warning.
+//!
 //! Per-machine opt-in/out lives on [`SbomConfig`] (by machine name), not on
 //! `Machine`, because `Machine` is serialized.
 //!
@@ -24,21 +29,33 @@ use infrazeug_core::infra::Infra;
 use infrazeug_core::machine::{Machine, MachineKind};
 use infrazeug_core::node::{NodeBody, NodeStatus};
 use infrazeug_core::RunReport;
+use infrazeug_sbom::image::{self, ImageCache, ImageScan};
 use infrazeug_sbom::probe::{self, Builtin, Extra};
 use infrazeug_sbom::{
-    cluster, commands, cyclonedx, osrelease, packages, store, time, Component, Distro, Sbom,
-    SbomFormat, Store,
+    cluster, commands, cyclonedx, model, osrelease, packages, store, time, Component,
+    ComponentKind, Distro, Sbom, SbomFormat, Store,
 };
 use infrazeug_shell::ShellOp;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Env switch: `INFRAZEUG_SBOM=0` (or `false`/`off`/`no`) disables collection.
 pub const SBOM_ENV: &str = "INFRAZEUG_SBOM";
 
 /// Upper bound for the whole collection of one machine.
 const MACHINE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Time one machine may spend on image scans, on top of [`MACHINE_TIMEOUT`].
+/// Images not started by then are reported as unchecked.
+const IMAGE_SCAN_BUDGET: Duration = Duration::from_secs(480);
+
+/// Upper bound for one image scan.
+const IMAGE_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default for [`SbomConfig::sbom_image_scan_limit`].
+pub const DEFAULT_IMAGE_SCAN_LIMIT: usize = 50;
 
 /// SBOM settings carried by `RunConfig` and the playbook bundle.
 ///
@@ -49,7 +66,8 @@ const MACHINE_TIMEOUT: Duration = Duration::from_secs(120);
 /// value that is set. `exclude` and `include_local` are unioned. `enabled` is
 /// switched off if either side disables it, so no layer can silently re-enable
 /// what another turned off. `extras` are unioned. `builtin_probes` is ANDed
-/// like `enabled`.
+/// like `enabled`, as is `scan_images`. `image_scan_limit` and `image_cache`
+/// take the first value that is set.
 #[derive(Clone, Debug)]
 pub struct SbomConfig {
     /// Master switch (builder side). `--no-sbom` and `INFRAZEUG_SBOM=0` also disable.
@@ -73,6 +91,14 @@ pub struct SbomConfig {
     pub extras: Vec<(MachineSelector, Extra)>,
     /// Run the built-in probes (k3s, rke2, helm, kubectl) on every eligible machine.
     pub builtin_probes: bool,
+    /// Scan the contents of container images on cluster nodes.
+    pub scan_images: bool,
+    /// Uncached image digests scanned per apply; `None` means
+    /// [`DEFAULT_IMAGE_SCAN_LIMIT`].
+    pub image_scan_limit: Option<usize>,
+    /// Directory of the digest-keyed image scan cache; `None` means
+    /// `$XDG_CACHE_HOME/infrazeug/image-sbom`.
+    pub image_cache: Option<PathBuf>,
 }
 
 /// Which machines an extra applies to.
@@ -131,6 +157,9 @@ impl Default for SbomConfig {
             store_root: None,
             extras: Vec::new(),
             builtin_probes: true,
+            scan_images: true,
+            image_scan_limit: None,
+            image_cache: None,
         }
     }
 }
@@ -187,11 +216,34 @@ impl SbomConfig {
         self
     }
 
+    /// Scan the contents of the container images found on a cluster node
+    /// (on by default). Needs `k3s ctr` or `ctr` on the node.
+    pub fn sbom_scan_images(mut self, on: bool) -> Self {
+        self.scan_images = on;
+        self
+    }
+
+    /// At most `n` uncached image digests are scanned per apply (default 50);
+    /// the rest are reported as a warning and marked unchecked.
+    pub fn sbom_image_scan_limit(mut self, n: usize) -> Self {
+        self.image_scan_limit = Some(n);
+        self
+    }
+
+    /// Keep the image scan cache in `dir` instead of the user cache directory.
+    pub fn image_cache_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.image_cache = Some(dir.into());
+        self
+    }
+
     /// Combine `self` (the higher-precedence layer, normally the bundle) with
     /// `lower` (normally `RunConfig`). See the type docs for the rule.
     pub fn merge(mut self, lower: &SbomConfig) -> SbomConfig {
         self.enabled &= lower.enabled;
         self.builtin_probes &= lower.builtin_probes;
+        self.scan_images &= lower.scan_images;
+        self.image_scan_limit = self.image_scan_limit.or(lower.image_scan_limit);
+        self.image_cache = self.image_cache.or_else(|| lower.image_cache.clone());
         for e in &lower.extras {
             if !self.extras.contains(e) {
                 self.extras.push(e.clone());
@@ -238,6 +290,13 @@ impl SbomConfig {
             None => Store::home(self.store_name.as_deref().unwrap_or("infrazeug"))?,
         };
         Ok(store.with_keep(self.keep.unwrap_or(Store::DEFAULT_KEEP)))
+    }
+
+    fn image_cache(&self) -> Option<ImageCache> {
+        match &self.image_cache {
+            Some(dir) => Some(ImageCache::new(dir)),
+            None => ImageCache::home().ok(),
+        }
     }
 
     fn eligible(&self, m: &Machine) -> bool {
@@ -328,13 +387,21 @@ pub async fn run_hook_warnings_to(
         }
     };
     let touched: BTreeSet<MachineId> = report.entries.iter().map(|e| e.machine_id).collect();
+    // Shared by all machines of this apply.
+    let scans_started = AtomicUsize::new(0);
+    let scans_started = &scans_started;
+    let timeout = if cfg.scan_images {
+        MACHINE_TIMEOUT + IMAGE_SCAN_BUDGET + IMAGE_SCAN_TIMEOUT
+    } else {
+        MACHINE_TIMEOUT
+    };
     let jobs = infra
         .machines
         .iter()
         .filter(|m| touched.contains(&m.id) && cfg.eligible(m))
         .map(|m| async move {
-            let fut = collect_machine(infra, report, executor, m, cfg);
-            match tokio::time::timeout(MACHINE_TIMEOUT, fut).await {
+            let fut = collect_machine(infra, report, executor, m, cfg, scans_started);
+            match tokio::time::timeout(timeout, fut).await {
                 Ok(r) => (m, r),
                 Err(_) => (m, (Err("collection timed out".to_string()), Vec::new())),
             }
@@ -430,6 +497,180 @@ fn k3s_wrapper(ctxs: &[KubeCtx]) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Launch wrappers (`sudo`, `env ...`) in front of the first kubectl command,
+/// for the image scan: the k3s one if there is a `k3s kubectl`, else any.
+fn scan_wrapper(ctxs: &[KubeCtx]) -> Vec<String> {
+    let k3s = k3s_wrapper(ctxs);
+    if !k3s.is_empty() {
+        return k3s;
+    }
+    ctxs.iter()
+        .find_map(|c| match c {
+            KubeCtx::Kubectl(p) => p
+                .iter()
+                .position(|t| t.rsplit('/').next() == Some("kubectl"))
+                .map(|i| p[..i].to_vec()),
+            KubeCtx::Helm(_) => None,
+        })
+        .unwrap_or_default()
+}
+
+/// `helm` command for reading releases when only a plain `kubectl` node ran:
+/// same wrappers and global flags, minus `--context` (helm calls it
+/// `--kube-context`). `None` for `k3s kubectl` or unusual flags.
+fn helm_from_kubectl(ctxs: &[KubeCtx]) -> Option<(Vec<String>, Vec<String>)> {
+    ctxs.iter().find_map(|c| {
+        let KubeCtx::Kubectl(p) = c else { return None };
+        let i = p
+            .iter()
+            .position(|t| t.rsplit('/').next() == Some("kubectl"))?;
+        let flags = &p[i + 1..];
+        if flags.iter().any(|t| t.starts_with("--context")) || p.iter().any(|t| t == "k3s") {
+            return None;
+        }
+        let mut helm = vec!["helm".to_string()];
+        helm.extend(flags.iter().cloned());
+        Some((p[..i].to_vec(), commands::helm_list(&helm)))
+    })
+}
+
+struct ImageScanRun<'a> {
+    prefix: &'a [String],
+    cache: Option<ImageCache>,
+    limit: usize,
+    started: &'a AtomicUsize,
+}
+
+fn image_label(c: &Component) -> String {
+    match (&c.version, &c.digest) {
+        (Some(t), _) => format!("{}:{t}", c.name),
+        (None, Some(d)) => format!("{}@{d}", c.name),
+        (None, None) => c.name.clone(),
+    }
+}
+
+/// Result of one scan command.
+enum ScanOutcome {
+    Scanned(ImageScan),
+    /// No `k3s ctr` / `ctr` on this machine: nothing here runs containers.
+    NoContainerd,
+    /// The node does not hold this image (it runs on another node).
+    Absent,
+    Failed(String),
+}
+
+async fn scan_one(
+    exec: &dyn OpExecutor,
+    id: MachineId,
+    prefix: &[String],
+    image: &Component,
+) -> ScanOutcome {
+    let refs = image::candidate_refs(image);
+    if refs.is_empty() {
+        return ScanOutcome::Failed("no usable image reference".into());
+    }
+    let nonce = image::new_nonce();
+    let mut argv = prefix.to_vec();
+    argv.extend(commands::image_scan(&nonce, &refs));
+    let op = ShellOp::run(argv);
+    let run = tokio::time::timeout(IMAGE_SCAN_TIMEOUT, exec.execute(id, &op));
+    let out = match run.await {
+        Err(_) => return ScanOutcome::Failed("timed out".into()),
+        Ok(Err(e)) => return ScanOutcome::Failed(e.to_string()),
+        Ok(Ok(o)) => o,
+    };
+    match out.exit_code {
+        0 => match image::parse_scan(&String::from_utf8_lossy(&out.stdout), &nonce) {
+            Ok(s) => ScanOutcome::Scanned(s),
+            Err(e) => ScanOutcome::Failed(e.to_string()),
+        },
+        commands::SCAN_NO_CONTAINERD => ScanOutcome::NoContainerd,
+        commands::SCAN_IMAGE_ABSENT => ScanOutcome::Absent,
+        code => ScanOutcome::Failed(format!(
+            "exit {code}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
+/// Scan the container images in `components` and attach the results as
+/// children. Cached digests cost nothing; the rest count against the
+/// per-apply limit. Failures are warnings in `soft`.
+async fn scan_images(
+    exec: &dyn OpExecutor,
+    id: MachineId,
+    run: &ImageScanRun<'_>,
+    components: &mut [Component],
+    soft: &mut Vec<String>,
+) {
+    let deadline = Instant::now() + IMAGE_SCAN_BUDGET;
+    let mut over_limit: Vec<String> = Vec::new();
+    let mut out_of_time: Vec<String> = Vec::new();
+    for c in components
+        .iter_mut()
+        .filter(|c| c.kind == ComponentKind::ContainerImage)
+    {
+        if let Some(scan) = c.digest.as_deref().and_then(|d| run.cache.as_ref()?.get(d)) {
+            scan.apply(c);
+            continue;
+        }
+        let label = image_label(c);
+        if Instant::now() >= deadline {
+            c.properties.insert(
+                model::PROP_IMAGE_UNCHECKED.to_string(),
+                "scan time budget used up".to_string(),
+            );
+            out_of_time.push(label);
+            continue;
+        }
+        if run.started.fetch_add(1, Ordering::SeqCst) >= run.limit {
+            run.started.fetch_sub(1, Ordering::SeqCst);
+            c.properties.insert(
+                model::PROP_IMAGE_UNCHECKED.to_string(),
+                format!("image scan limit of {} reached", run.limit),
+            );
+            over_limit.push(label);
+            continue;
+        }
+        match scan_one(exec, id, run.prefix, c).await {
+            ScanOutcome::Scanned(scan) => {
+                scan.apply(c);
+                if let (Some(d), Some(cache)) = (c.digest.as_deref(), run.cache.as_ref()) {
+                    // A cache that cannot be written only costs a rescan.
+                    let _ = cache.put(d, &scan);
+                }
+            }
+            ScanOutcome::NoContainerd => {
+                run.started.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+            ScanOutcome::Absent => {
+                run.started.fetch_sub(1, Ordering::SeqCst);
+            }
+            ScanOutcome::Failed(e) => soft.push(format!("image {label} scan failed: {e}")),
+        }
+    }
+    for (what, list) in [
+        ("image scan limit reached", over_limit),
+        ("image scan time budget used up", out_of_time),
+    ] {
+        if !list.is_empty() {
+            let shown: Vec<&str> = list.iter().take(5).map(String::as_str).collect();
+            let more = list.len().saturating_sub(shown.len());
+            soft.push(format!(
+                "{what}; {} images unchecked: {}{}",
+                list.len(),
+                shown.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+    }
+}
+
 /// Built-in probes and extras. Failures become warnings in `soft`.
 async fn collect_apps(
     exec: &dyn OpExecutor,
@@ -509,9 +750,10 @@ async fn collect_machine(
     exec: &dyn OpExecutor,
     m: &Machine,
     cfg: &SbomConfig,
+    scans_started: &AtomicUsize,
 ) -> (Result<Sbom, String>, Vec<String>) {
     let mut soft: Vec<String> = Vec::new();
-    let r = collect_inner(infra, report, exec, m, cfg, &mut soft).await;
+    let r = collect_inner(infra, report, exec, m, cfg, scans_started, &mut soft).await;
     (r, soft)
 }
 
@@ -521,6 +763,7 @@ async fn collect_inner(
     exec: &dyn OpExecutor,
     m: &Machine,
     cfg: &SbomConfig,
+    scans_started: &AtomicUsize,
     soft: &mut Vec<String>,
 ) -> Result<Sbom, String> {
     let mut components: Vec<Component> = Vec::new();
@@ -550,6 +793,10 @@ async fn collect_inner(
     let mut cluster_ok = false;
     let ctxs = kube_contexts(infra, report, m.id);
     let wrap = k3s_wrapper(&ctxs);
+    let scan_wrap = scan_wrapper(&ctxs);
+    let helm_fallback = helm_from_kubectl(&ctxs);
+    let mut hints: Vec<cluster::HelmHint> = Vec::new();
+    let mut pod_images = false;
     for ctx in ctxs {
         let (what, argv) = match &ctx {
             KubeCtx::Helm(p) => ("helm list", commands::helm_list(p)),
@@ -558,7 +805,13 @@ async fn collect_inner(
         let parsed = match run_text(exec, m.id, argv).await {
             Ok(text) => match &ctx {
                 KubeCtx::Helm(_) => cluster::parse_helm_list(&text),
-                KubeCtx::Kubectl(_) => cluster::parse_pods(&text),
+                KubeCtx::Kubectl(_) => {
+                    pod_images = true;
+                    if let Ok(h) = cluster::pod_helm_hints(&text) {
+                        hints.extend(h);
+                    }
+                    cluster::parse_pods(&text)
+                }
             }
             .map_err(|e| e.to_string()),
             Err(e) => Err(e),
@@ -574,6 +827,31 @@ async fn collect_inner(
             }
             Err(e) => soft.push(format!("{what} failed: {e}")),
         }
+    }
+
+    if pod_images {
+        let mut releases: Vec<Component> = components
+            .iter()
+            .filter(|c| c.kind == ComponentKind::HelmChart)
+            .cloned()
+            .collect();
+        if releases.is_empty() && !hints.is_empty() {
+            if let Some((prefix, argv)) = &helm_fallback {
+                if let ProbeRun::Output(o) = run_probe(exec, m.id, prefix, argv).await {
+                    releases = cluster::parse_helm_list(&o).unwrap_or_default();
+                }
+            }
+        }
+        cluster::attribute_helm(&mut components, &hints, &releases);
+    }
+    if cfg.scan_images && pod_images {
+        let scan = ImageScanRun {
+            prefix: &scan_wrap,
+            cache: cfg.image_cache(),
+            limit: cfg.image_scan_limit.unwrap_or(DEFAULT_IMAGE_SCAN_LIMIT),
+            started: scans_started,
+        };
+        scan_images(exec, m.id, &scan, &mut components, soft).await;
     }
 
     let extras: Vec<&Extra> = cfg
@@ -913,6 +1191,52 @@ mod tests {
         assert!(c.clone().disabled().resolve(false, None, None).is_none());
         let r = c.resolve(false, Some("x".into()), None).unwrap();
         assert_eq!(r.repo_dir, Some(PathBuf::from("x")));
+    }
+
+    #[test]
+    fn image_scan_settings_merge() {
+        let d = SbomConfig::default();
+        assert!(d.scan_images && d.image_scan_limit.is_none());
+        // Like `enabled`, either layer can switch the scan off.
+        assert!(
+            !d.clone()
+                .merge(&d.clone().sbom_scan_images(false))
+                .scan_images
+        );
+        assert!(!d.clone().sbom_scan_images(false).merge(&d).scan_images);
+        let m = d
+            .clone()
+            .sbom_image_scan_limit(5)
+            .merge(&d.clone().sbom_image_scan_limit(9).image_cache_dir("c"));
+        assert_eq!(m.image_scan_limit, Some(5));
+        assert_eq!(m.image_cache, Some(PathBuf::from("c")));
+    }
+
+    #[test]
+    fn helm_list_command_is_derived_from_plain_kubectl_only() {
+        let k = |v: &[&str]| vec![KubeCtx::Kubectl(v.iter().map(|s| s.to_string()).collect())];
+        let (wrap, argv) = helm_from_kubectl(&k(&[
+            "sudo",
+            "env",
+            "KUBECONFIG=/k",
+            "kubectl",
+            "--kubeconfig",
+            "/c",
+        ]))
+        .unwrap();
+        assert_eq!(wrap, ["sudo", "env", "KUBECONFIG=/k"]);
+        assert_eq!(&argv[..3], ["helm", "--kubeconfig", "/c"]);
+        assert!(argv.contains(&"list".to_string()));
+        assert!(helm_from_kubectl(&k(&["k3s", "kubectl"])).is_none());
+        assert!(helm_from_kubectl(&k(&["kubectl", "--context", "x"])).is_none());
+        assert_eq!(
+            scan_wrapper(&k(&["sudo", "k3s", "kubectl"])),
+            ["sudo".to_string()]
+        );
+        assert_eq!(
+            scan_wrapper(&k(&["env", "A=b", "kubectl"])),
+            ["env".to_string(), "A=b".to_string()]
+        );
     }
 
     #[test]

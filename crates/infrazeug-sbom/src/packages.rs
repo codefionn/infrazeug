@@ -86,6 +86,83 @@ pub fn parse_dpkg(out: &str, distro: Option<&Distro>) -> Vec<Component> {
         .collect()
 }
 
+/// Parse a dpkg `status` file (or the concatenated `status.d/*` files of a
+/// distroless image): blank-line separated paragraphs of `Field: value`
+/// lines, continuation lines starting with a space.
+///
+/// A paragraph with a `Status` field other than `install ok installed` is
+/// dropped; one without the field is kept, since distroless `status.d` files
+/// are not always complete. `Source: name (version)` becomes the
+/// `infrazeug:source-*` properties; without it the source is the package
+/// itself at the binary version minus a `+bN` binNMU suffix.
+pub fn parse_dpkg_status(text: &str, distro: Option<&Distro>) -> Vec<Component> {
+    #[derive(Default)]
+    struct Para<'a> {
+        package: Option<&'a str>,
+        version: Option<&'a str>,
+        arch: Option<&'a str>,
+        status: Option<&'a str>,
+        source: Option<&'a str>,
+    }
+    fn flush(p: &mut Para, distro: Option<&Distro>, out: &mut Vec<Component>) {
+        let p = std::mem::take(p);
+        let (Some(name), Some(ver)) = (p.package, p.version) else {
+            return;
+        };
+        if p.status.is_some_and(|s| s != "install ok installed") {
+            return;
+        }
+        let (epoch, plain) = match ver.split_once(':') {
+            Some((e, v)) if !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()) => (Some(e), v),
+            _ => (None, ver),
+        };
+        let c = package(PackageManager::Dpkg, distro, name, plain, p.arch, epoch);
+        let (src_name, src_ver) = match p.source {
+            Some(src) => match src.split_once('(') {
+                Some((n, v)) => (
+                    nonempty(n).unwrap_or(name),
+                    nonempty(v.trim_end_matches(')')).unwrap_or(ver),
+                ),
+                None => (nonempty(src).unwrap_or(name), ver),
+            },
+            None => (name, ver),
+        };
+        // `1.2-3+b1` is a binary-only rebuild of source version `1.2-3`.
+        let src_ver = match src_ver.rfind("+b") {
+            Some(i)
+                if i + 2 < src_ver.len()
+                    && src_ver[i + 2..].bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                &src_ver[..i]
+            }
+            _ => src_ver,
+        };
+        out.push(with_source(c, Some(src_name), Some(src_ver)));
+    }
+    let mut out = Vec::new();
+    let mut cur = Para::default();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            flush(&mut cur, distro, &mut out);
+        } else if line.starts_with([' ', '\t']) {
+            // continuation of a multi-line field (Description, Conffiles)
+        } else if let Some((k, v)) = line.split_once(':') {
+            let v = nonempty(v);
+            match k {
+                "Package" => cur.package = v,
+                "Version" => cur.version = v,
+                "Architecture" => cur.arch = v,
+                "Status" => cur.status = v,
+                "Source" => cur.source = v,
+                _ => {}
+            }
+        }
+    }
+    flush(&mut cur, distro, &mut out);
+    out
+}
+
 /// Parse the apk installed database (`/lib/apk/db/installed`): blank-line
 /// separated blocks of `P:` name, `V:` version, `A:` architecture and `o:`
 /// origin (source package) lines.
@@ -270,6 +347,40 @@ mod tests {
         );
         assert_eq!(c[1].version.as_deref(), Some("2.39-17.fc40"));
         assert!(!c[1].purl.contains("epoch"));
+    }
+
+    #[test]
+    fn dpkg_status_file() {
+        let c = parse_dpkg_status(
+            include_str!("../tests/fixtures/dpkg-status.txt"),
+            Some(&d("debian", "12")),
+        );
+        let names: Vec<_> = c.iter().map(|c| c.name.as_str()).collect();
+        // Removed package and the paragraph without a version are dropped.
+        assert_eq!(names, ["libssl3", "curl", "bash", "libc6"]);
+        // Explicit `Source: name (version)`; the +b1 rebuild suffix is cut.
+        assert_eq!(c[0].properties[SOURCE_NAME], "openssl");
+        assert_eq!(c[0].properties[SOURCE_VERSION], "3.0.11-1~deb12u2");
+        assert_eq!(c[0].version.as_deref(), Some("3.0.11-1~deb12u2+b1"));
+        // `Source: curl` without a version: the binary version.
+        assert_eq!(c[1].properties[SOURCE_NAME], "curl");
+        assert_eq!(c[1].properties[SOURCE_VERSION], "7.88.1-10+deb12u5");
+        // No Source field: the package is its own source, binNMU cut.
+        assert_eq!(c[2].properties[SOURCE_NAME], "bash");
+        assert_eq!(c[2].properties[SOURCE_VERSION], "5.2.15-2");
+        // Epoch moves into the purl like parse_dpkg does.
+        assert_eq!(c[3].version.as_deref(), Some("2:2.36-9+deb12u4+b1"));
+        assert_eq!(c[3].properties[SOURCE_NAME], "glibc");
+        assert!(c[3].purl.starts_with("pkg:deb/debian/libc6@2%3A2.36"));
+    }
+
+    #[test]
+    fn dpkg_status_d_files_without_status_are_kept() {
+        let text = "Package: base-files\nVersion: 12.4\nArchitecture: amd64\n\n\
+                    Package: tzdata\nStatus: install ok installed\nVersion: 2024a-0\n\n";
+        let c = parse_dpkg_status(text, None);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].name, "base-files");
     }
 
     #[test]

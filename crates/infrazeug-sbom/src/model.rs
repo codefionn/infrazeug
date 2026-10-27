@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 /// Package manager family of a host OS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PackageManager {
@@ -22,7 +24,7 @@ impl PackageManager {
 }
 
 /// Host OS identity from `/etc/os-release`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Distro {
     /// `ID`, lowercase (`debian`, `alpine`, `fedora`).
     pub id: String,
@@ -68,7 +70,7 @@ impl Distro {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ComponentKind {
     OsPackage,
     HelmChart,
@@ -80,7 +82,7 @@ pub enum ComponentKind {
 }
 
 /// One entry of the bill of materials.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Component {
     pub kind: ComponentKind,
     pub name: String,
@@ -108,6 +110,21 @@ pub const PROP_BUNDLED_IN: &str = "infrazeug:bundled-in";
 /// Property: the version string as the tool printed it, when `version` was
 /// normalised (leading `v` and `+build` metadata removed for OSV).
 pub const PROP_VERSION_RAW: &str = "infrazeug:version-raw";
+
+/// Property on an image component: distro of its root filesystem
+/// (`debian-12`, same shape as the purl `distro` qualifier). Audit uses it to
+/// pick the OSV ecosystem for the image's OS packages.
+pub const PROP_DISTRO: &str = "infrazeug:distro";
+/// Property on an image component: `<namespace>/<release>` of the helm
+/// release whose pods use the image (comma separated when several).
+pub const PROP_HELM_RELEASE: &str = "infrazeug:helm-release";
+/// Property on an image component: what the content scan could not check
+/// (`;` separated), for example the scan limit or a missing `rpm`.
+pub const PROP_IMAGE_UNCHECKED: &str = "infrazeug:image-unchecked";
+/// Property on a package found in a lockfile: path of that file in the image.
+pub const PROP_LOCKFILE: &str = "infrazeug:lockfile";
+/// Property on a lockfile package: `dev` for development dependencies.
+pub const PROP_SCOPE: &str = "infrazeug:scope";
 
 impl Component {
     /// Components below this one, depth first, each with its direct parent.

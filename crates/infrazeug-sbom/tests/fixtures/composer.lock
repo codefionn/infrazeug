@@ -1,0 +1,11 @@
+{
+  "_readme": ["x"],
+  "packages": [
+    {"name": "symfony/http-foundation", "version": "v6.4.1", "type": "library"},
+    {"name": "monolog/monolog", "version": "3.5.0"},
+    {"name": "acme/dev-thing", "version": "dev-main"}
+  ],
+  "packages-dev": [
+    {"name": "phpunit/phpunit", "version": "10.5.3"}
+  ]
+}

@@ -65,6 +65,117 @@ pub fn if_installed(argv: &[String]) -> Vec<String> {
     a
 }
 
+/// Exit status of [`image_scan`] when neither `k3s` nor `ctr` exists.
+pub const SCAN_NO_CONTAINERD: i32 = 127;
+/// Exit status of [`image_scan`] when none of the refs is in containerd's
+/// `k8s.io` namespace on this node.
+pub const SCAN_IMAGE_ABSENT: i32 = 3;
+
+/// Largest file the image scan reads, in bytes.
+pub const SCAN_MAX_FILE: u64 = 20 * 1024 * 1024;
+
+/// Shell script behind [`image_scan`].
+///
+/// Positional parameters: the section nonce, then candidate image refs. It
+/// mounts the first ref containerd knows read-only (`images mount` without
+/// `--rw`) in a `mktemp -d` directory, prints delimited sections, and unmounts
+/// and removes the directory from an `EXIT` trap, so cleanup also runs on
+/// errors and signals. Files are only read when their fully resolved path is a
+/// regular file inside the mount, so an absolute symlink in an image cannot
+/// pull in host files. The directory is removed with `rmdir`, never `rm -rf`.
+pub const IMAGE_SCAN_SCRIPT: &str = r#"nonce=$1; shift
+M="@@infrazeug:$nonce"
+emit() { printf '%s:%s@@\n' "$M" "$1"; }
+if command -v k3s >/dev/null 2>&1; then
+  ctr="k3s ctr"; cri="k3s crictl"
+elif command -v ctr >/dev/null 2>&1; then
+  ctr="ctr"; cri=""; if command -v crictl >/dev/null 2>&1; then cri="crictl"; fi
+else
+  exit 127
+fi
+ref=
+for r in "$@"; do
+  if $ctr -n k8s.io images ls -q 2>/dev/null | grep -Fxq -- "$r"; then ref=$r; break; fi
+done
+[ -n "$ref" ] || exit 3
+mounted=
+dir=
+cleanup() {
+  if [ -n "$mounted" ]; then
+    $ctr -n k8s.io images unmount "$dir" >/dev/null 2>&1 || umount "$dir" >/dev/null 2>&1
+  fi
+  if [ -n "$dir" ]; then rmdir "$dir" 2>/dev/null; fi
+}
+trap cleanup EXIT
+trap 'exit 130' HUP INT TERM
+dir=$(mktemp -d) || exit 4
+real=$(readlink -f -- "$dir") && dir=$real
+mounted=1
+$ctr -n k8s.io images mount "$ref" "$dir" >/dev/null || exit 5
+safe() {
+  r=$(readlink -f -- "$dir/$1" 2>/dev/null) || return 1
+  case "$r" in "$dir"/*) ;; *) return 1 ;; esac
+  [ -f "$r" ] || return 1
+  [ "$(wc -c <"$r")" -le 20971520 ] || return 1
+  printf '%s' "$r"
+}
+dump() {
+  p=$(safe "$2") || return 1
+  emit "$1"; cat -- "$p"; printf '\n'
+}
+dump os-release etc/os-release || dump os-release usr/lib/os-release
+dump dpkg-status var/lib/dpkg/status
+for f in "$dir"/var/lib/dpkg/status.d/*; do
+  case "$f" in *.md5sums) continue ;; esac
+  dump dpkg-status "${f#"$dir"/}"
+done
+dump apk lib/apk/db/installed
+if [ -d "$dir/var/lib/rpm" ] || [ -d "$dir/usr/lib/sysimage/rpm" ]; then
+  if command -v rpm >/dev/null 2>&1; then
+    if rpmout=$(rpm --root "$dir" -qa --queryformat '%{NAME}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n' 2>/dev/null); then
+      emit rpm; printf '%s\n' "$rpmout"
+    else
+      emit rpm-failed
+    fi
+  else
+    emit rpm-unchecked
+  fi
+fi
+if [ -n "$cri" ]; then
+  if crijson=$($cri inspecti -o json "$ref" 2>/dev/null); then
+    emit crictl; printf '%s\n' "$crijson"
+  else
+    emit crictl-failed
+  fi
+else
+  emit crictl-missing
+fi
+for root in app var/www/html srv usr/src/app var/www; do
+  r=$(readlink -f -- "$dir/$root" 2>/dev/null) || continue
+  case "$r" in "$dir"/*) ;; *) continue ;; esac
+  [ -d "$r" ] || continue
+  find -P "$r" -maxdepth 3 -name node_modules -prune -o -type f \( -name composer.lock -o -name package-lock.json \) -print 2>/dev/null
+done | sort -u | while IFS= read -r f; do
+  rel=${f#"$dir"/}
+  dump "lock:/$rel" "$rel"
+done
+emit done
+"#;
+
+/// Scan one container image on the node, read-only, in a single round trip.
+///
+/// `nonce` makes the section delimiters unguessable for image content;
+/// `refs` are candidate names of the image in containerd (tag ref, digest
+/// ref). Run it behind the same `sudo`/`env` wrapper as the cluster commands.
+/// Exit [`SCAN_NO_CONTAINERD`] and [`SCAN_IMAGE_ABSENT`] are not failures.
+pub fn image_scan(nonce: &str, refs: &[String]) -> Vec<String> {
+    let mut a: Vec<String> = ["sh", "-c", IMAGE_SCAN_SCRIPT, "sh", nonce]
+        .map(String::from)
+        .to_vec();
+    a.extend(refs.iter().cloned());
+    a
+}
+
 /// Exit status [`if_installed`] uses for a missing program.
 pub const NOT_INSTALLED: i32 = 127;
 
@@ -144,5 +255,22 @@ mod tests {
             ["helm", "version", "--template", "{{.Version}}"]
         );
         assert_eq!(kubectl_version().last().map(String::as_str), Some("json"));
+    }
+
+    #[test]
+    fn image_scan_mounts_read_only_and_always_cleans_up() {
+        let a = image_scan("n0nce", &["docker.io/library/php:8.2".into()]);
+        assert_eq!(&a[..2], ["sh", "-c"]);
+        assert_eq!(&a[3..], ["sh", "n0nce", "docker.io/library/php:8.2"]);
+        let s = &a[2];
+        assert!(s.contains("images mount \"$ref\" \"$dir\""));
+        assert!(!s.contains("--rw"), "mount must stay read-only");
+        assert!(s.contains("trap cleanup EXIT"));
+        assert!(s.contains("images unmount") && s.contains("rmdir"));
+        assert!(!s.contains("rm -rf"));
+        assert!(s.contains("k3s ctr") && s.contains("k3s crictl"));
+        assert!(s.contains("mktemp -d"));
+        // Refs are positional parameters, never spliced into the script.
+        assert!(!s.contains("php:8.2"));
     }
 }

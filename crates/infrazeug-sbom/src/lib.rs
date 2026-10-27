@@ -30,6 +30,7 @@ pub mod cyclonedx;
 pub mod diff;
 pub mod glob;
 pub mod ignore;
+pub mod image;
 pub mod model;
 pub mod osrelease;
 pub mod osv;
