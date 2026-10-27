@@ -105,7 +105,7 @@ OSV answers are cached in `$XDG_CACHE_HOME/infrazeug/osv/` (fallback `$HOME/.cac
 
 `sbom_audit` always runs offline. It reads only the OSV cache, never touches the network, and writes no VEX file, so run `infrazeug sbom audit` first to fill the cache. It applies the same ignore file as the CLI, relative to the server's working directory. Nothing here reads the vault.
 
-While `infrazeug mcp serve` is still building the playbook (watch mode), the SBOM tools and resources are not yet available.
+`infrazeug mcp serve` runs in watch mode. While it builds the playbook, the SBOM tools and `sbom://` resources are missing. Once the build finishes, the proxy forwards the tools and the `sbom://` resources to the playbook process, so they appear in the lists and can be read.
 
 ## Limitations
 

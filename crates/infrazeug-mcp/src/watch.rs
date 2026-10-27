@@ -25,6 +25,7 @@ use tracing::info;
 use crate::api_docs;
 use crate::building::BuildingExecutor;
 use crate::builtins::{self, GraphInput, GRAPH, SEARCH_API_DOCS};
+use crate::sbom::SBOM_URI_PREFIX;
 use crate::server::InfraServer;
 use infrazeug_core::GraphView;
 
@@ -209,7 +210,14 @@ impl ServerHandler for WatchProxy {
         request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        self.inner.docs.list_resources(request, context).await
+        let mut out = self.inner.docs.list_resources(request, context).await?;
+        // SBOM resources come from the playbook child, which knows the store.
+        if let Some(peer) = &*self.inner.live.read().await {
+            let live = peer.list_all_resources().await.map_err(service_err)?;
+            out.resources
+                .extend(live.into_iter().filter(|r| r.uri.starts_with(SBOM_URI_PREFIX)));
+        }
+        Ok(out)
     }
 
     async fn read_resource(
@@ -217,6 +225,11 @@ impl ServerHandler for WatchProxy {
         request: ReadResourceRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResult, McpError> {
+        if request.uri.starts_with(SBOM_URI_PREFIX) {
+            if let Some(peer) = &*self.inner.live.read().await {
+                return peer.read_resource(request).await.map_err(service_err);
+            }
+        }
         self.inner.docs.read_resource(request, context).await
     }
 
@@ -277,5 +290,69 @@ mod tests {
         let seeded = proxy.warmup_graph_tool(None).await.unwrap();
         let seeded_json = serde_json::to_string(&seeded).unwrap();
         assert!(seeded_json.contains("nginx"));
+    }
+
+    #[tokio::test]
+    async fn sbom_resources_forward_to_live_child() {
+        use async_trait::async_trait;
+        use crate::{InfraExecutor, McpBuilder, ToolRun};
+        use infrazeug_core::Infra;
+
+        struct NoExec;
+        #[async_trait]
+        impl InfraExecutor for NoExec {
+            async fn run(&self, _infra: Infra) -> anyhow::Result<ToolRun> {
+                anyhow::bail!("not used")
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("izmcp-watch-sbom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = infrazeug_sbom::Store::new(&dir);
+        store
+            .save(
+                "web",
+                include_str!("../../infrazeug-sbom/tests/fixtures/golden.cdx.json"),
+            )
+            .unwrap();
+
+        // Child MCP server with the store, connected over an in-memory pipe.
+        let (child_t, client_t) = tokio::io::duplex(1 << 16);
+        let builder = McpBuilder::new(vec![])
+            .with_executor(Arc::new(NoExec))
+            .with_sbom_store(store);
+        tokio::spawn(builder.serve(child_t));
+        let live: LiveClient = ().serve(client_t).await.unwrap();
+
+        let proxy = WatchProxy::new();
+        // Front-end client talking to the proxy.
+        let (proxy_t, front_t) = tokio::io::duplex(1 << 16);
+        let p = proxy.clone();
+        tokio::spawn(async move {
+            let running = p.serve_with_ct(proxy_t, CancellationToken::new()).await?;
+            running.waiting().await?;
+            anyhow::Ok(())
+        });
+        let front = ().serve(front_t).await.unwrap();
+
+        // Warming: no sbom resources, reads fail.
+        let before = front.list_all_resources().await.unwrap();
+        assert!(!before.iter().any(|r| r.uri.starts_with(SBOM_URI_PREFIX)));
+        assert!(front
+            .read_resource(ReadResourceRequestParams::new("sbom://web/latest"))
+            .await
+            .is_err());
+
+        proxy.set_live(live).await.unwrap();
+
+        let after = front.list_all_resources().await.unwrap();
+        assert!(after.iter().any(|r| r.uri == "sbom://web/latest"));
+        assert!(after.iter().any(|r| r.uri == crate::DOCS_URI));
+        let doc = front
+            .read_resource(ReadResourceRequestParams::new("sbom://web/latest"))
+            .await
+            .unwrap();
+        assert!(!doc.contents.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
