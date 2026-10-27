@@ -150,7 +150,7 @@ pub fn audit_json(
     }
     let queries: Vec<_> = picked.iter().flat_map(|(_, s)| audit::queries(s)).collect();
     // base_url None: cache only, TTL ignored, no HTTP client is built.
-    let (answers, _warnings) = osv::resolve_blocking(&queries, None, cache, now)?;
+    let (answers, resolve_warnings) = osv::resolve_blocking(&queries, None, cache, now)?;
     let reports: Vec<_> = picked
         .iter()
         .map(|(snap, sbom)| {
@@ -166,6 +166,8 @@ pub fn audit_json(
     let mut v = audit::to_json(&reports, min);
     if let Some(o) = v.as_object_mut() {
         o.insert("offline".into(), json!(true));
+        let warnings: Vec<&String> = ignore.warnings().iter().chain(&resolve_warnings).collect();
+        o.insert("warnings".into(), json!(warnings));
     }
     Ok(v)
 }

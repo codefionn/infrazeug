@@ -84,6 +84,27 @@ A component can contain others. CycloneDX output nests them under `components`, 
 
 Snapshots written before nesting existed load unchanged. Application components carry the marker property `infrazeug:kind=application`, because helm charts use the same CycloneDX type. Without the marker, `application` means a helm chart.
 
+## Image content scan
+
+For every container image the pod scan finds on a cluster machine, infrazeug looks inside the image on that node. This is on by default. Turn it off with `SbomConfig::sbom_scan_images(false)` or `RunConfig::sbom_scan_images(false)`.
+
+It is read-only and pulls nothing from a registry. The script mounts the image read-only with `k3s ctr -n k8s.io images mount` (or `ctr -n k8s.io` when k3s is absent) into a `mktemp` directory, reads files, then unmounts and removes the directory from a shell trap, so cleanup also happens after an error. It uses the same `sudo` or `env` prefix as the cluster collection. One `sh` script per image prints delimited sections, so each image costs one round trip. Image environment variables come from `crictl inspecti -o json` when `crictl` (or `k3s crictl`) exists.
+
+What is read from the image:
+
+- `etc/os-release` (or `usr/lib/os-release`) for the distro. It is stored on the image as `infrazeug:distro=<id>-<version>`, for example `debian-12`.
+- `var/lib/dpkg/status` and `var/lib/dpkg/status.d/*` (distroless), with the `Source:` field for the source package name and version.
+- `lib/apk/db/installed`.
+- RPM databases, through `rpm --root <dir> -qa` and only if `rpm` exists on the node. Otherwise the image gets a note in `infrazeug:image-unchecked`.
+- Runtime versions from `PHP_VERSION`, `NODE_VERSION`, `PYTHON_VERSION`, `GOLANG_VERSION`, `RUBY_VERSION` and `JAVA_VERSION`, recorded as application components with a CPE and `pkg:generic/<runtime>@<version>`.
+- `composer.lock` and `package-lock.json` under `/app`, `/var/www/html`, `/srv`, `/usr/src/app` and `/var/www`, at most 3 levels deep. `node_modules` is not searched, and files over 20 MB are skipped. npm lockfile versions 1, 2 and 3 are read.
+
+All of it is nested under the image component. Images with a digest are cached on the controller in `$XDG_CACHE_HOME/infrazeug/image-sbom/<digest>.json` (fallback `$HOME/.cache`). Images without a digest are scanned each time and not cached. At most 50 uncached digests are scanned per apply (`sbom_image_scan_limit`). The rest produce a warning and are listed as unchecked.
+
+An image whose pods carry the labels `app.kubernetes.io/instance` and either `helm.sh/chart` or `app.kubernetes.io/managed-by=Helm` gets `infrazeug:helm-release=<namespace>/<release>` when `helm list` has that release in the namespace.
+
+Requirements: `k3s ctr` or `ctr` on the node, enough rights to reach the containerd socket (usually root), and `sh`. If containerd cannot be reached, the machine gets a warning and the image stays unscanned.
+
 ## CLI
 
 ```
@@ -99,7 +120,7 @@ infrazeug sbom [--store DIR] audit [--machine M] [--at TS] [--offline] [--min-se
 
 ## Audit
 
-`sbom audit` checks the latest snapshot of each machine (or `--machine`, `--at`) against OSV.dev. It sends `POST /v1/querybatch` (1000 queries per request, following page tokens), then `GET /v1/vulns/{id}` for each hit. The base URL is `https://api.osv.dev`, or `INFRAZEUG_OSV_URL` when set.
+`sbom audit` checks the latest snapshot of each machine (or `--machine`, `--at`) against OSV.dev. It sends `POST /v1/querybatch` (1000 queries per request, following page tokens), then `GET /v1/vulns/{id}` for each hit, with up to 8 detail requests in flight at once. The base URL is `https://api.osv.dev`, or `INFRAZEUG_OSV_URL` when set.
 
 OS packages are queried by name, version and ecosystem, not by purl. The ecosystem comes from the distro:
 
@@ -113,9 +134,20 @@ OS packages are queried by name, version and ecosystem, not by purl. The ecosyst
 | rhel | `Red Hat` (best effort) |
 | others | not checked |
 
-Queries are deduplicated by ecosystem, name and version. Helm charts and container images are listed as unchecked, with a summary line, and are never findings.
+Queries are deduplicated by ecosystem, name and version. Helm charts and container images are listed as unchecked, with a summary line, and are never findings. The packages inside an image are audited as their own components.
 
-Severity comes from the CVSS v3 vector in `severity[]` (base score computed locally), else from `database_specific.severity` or `affected[].ecosystem_specific.severity` (for example Debian urgency or GHSA levels), else `unknown`. For `--min-severity`, `unknown` ranks like medium. The default threshold is `low`.
+Components below an image follow these rules:
+
+- OS packages use the ecosystem of the image's own distro (`infrazeug:distro`), not the host's, with the same source name and version rules as host packages. If the image has no distro, its OS packages are unchecked with the reason `image distro unknown`.
+- Composer packages are queried in the `Packagist` ecosystem with the name `vendor/package`. npm packages use `npm`.
+- Any component with an `infrazeug:osv:ecosystem` and `infrazeug:osv:name` property is queried with them (the Go extras and built-in probes, for example).
+- Runtimes recorded from image environment variables have a CPE but no OSV mapping. They are listed as unchecked with the reason `runtime: no OSV advisories (CPE recorded, not matched)`. Other applications without a mapping are unchecked with `application: no OSV mapping`.
+
+Findings in nested components carry a `via` value: the image with its tag and, when known, its helm release, for example `shop/php:8.2-fpm (helm web/shop)`. The table adds a VIA column when any finding has one. JSON findings and unchecked entries have a `via` field, and SARIF messages add `via <image>`. SARIF artifact locations are absolute, percent-encoded `file://` URIs.
+
+PHP caveat: official PHP images build PHP from source, so the runtime is not a distro package. It is recorded with its CPE but stays unchecked, because OSV has no PHP runtime advisories. PHP packaged by the distro and Composer packages are checked.
+
+Severity comes from the CVSS v3 vector in `severity[]` (base score computed locally), else from other `severity[]` entries with a label such as `{"type": "Ubuntu", "score": "medium"}`, else from `database_specific.severity` or `affected[].ecosystem_specific.severity` (for example Debian urgency or GHSA levels), else `unknown`. For `--min-severity`, `unknown` ranks like medium. The default threshold is `low`.
 
 Exit codes:
 
@@ -127,7 +159,7 @@ Exit codes:
 
 A network error without `--offline` exits 2 and prints no partial result.
 
-After an audit, `<timestamp>.vex.json` is written next to the audited snapshot. It is a CycloneDX 1.6 document with one `vulnerabilities[]` entry per finding: state `in_triage` for active findings, `not_affected` (detail is the reason) for suppressed ones. The `.cdx.json` snapshot is never modified.
+After an audit, `<timestamp>.vex.json` is written next to the audited snapshot. It is a CycloneDX 1.6 document with one `vulnerabilities[]` entry per advisory id. The entry is `in_triage` if any affected component has an active finding, and `not_affected` (detail is the reason) if all are suppressed. Each `affects` item has an `infrazeug:analysis` property with its own state, so an id that is suppressed on one component and active on another appears once. The rating method is `CVSSv3` or `CVSSv31`, following the vector prefix. The `.cdx.json` snapshot is never modified.
 
 ## Ignore file
 
@@ -160,13 +192,16 @@ OSV answers are cached in `$XDG_CACHE_HOME/infrazeug/osv/` (fallback `$HOME/.cac
 | `sbom_audit` | Tool. Optional `machine`, optional `min_severity` (default `low`). Same JSON as `audit --format json`. |
 | `sbom://<machine>/latest` | Resource. CycloneDX JSON of the newest snapshot. One per machine in the store. |
 
+The JSON from `sbom_audit` has a `warnings` array with expired suppressions and cache problems.
+
 `sbom_audit` always runs offline. It reads only the OSV cache, never touches the network, and writes no VEX file, so run `infrazeug sbom audit` first to fill the cache. It applies the same ignore file as the CLI, relative to the server's working directory. Nothing here reads the vault.
 
 `infrazeug mcp serve` runs in watch mode. While it builds the playbook, the SBOM tools and `sbom://` resources are missing. Once the build finishes, the proxy forwards the tools and the `sbom://` resources to the playbook process, so they appear in the lists and can be read.
 
 ## Limitations
 
-- Container images are not scanned layer by layer. Only the reference and digest are recorded, and images are reported as unchecked.
+- Images are scanned through containerd on the node, so images that were never pulled there, and nodes without `ctr`, are not covered. Go binaries inside images are not inspected.
+- Runtimes in images are matched by CPE only in the SBOM. No CPE or NVD matching happens in the audit.
 - Helm charts have no OSV ecosystem and are unchecked.
 - Probes only run read-only version commands. They find what a command prints, not what a binary was built from.
 - Pull mode is not covered. Nothing collects or audits SBOMs on pull-mode machines.

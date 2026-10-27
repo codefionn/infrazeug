@@ -281,7 +281,85 @@ fn json_sarif_and_output_file() {
     assert_eq!(s["runs"][0]["results"][0]["ruleId"], "DSA-1");
     assert_eq!(
         s["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
-        e.snapshot.display().to_string()
+        infrazeug_sbom::sarif::file_uri(&e.snapshot.display().to_string())
+    );
+}
+
+#[test]
+fn image_findings_show_via_column_and_sarif_uri_is_encoded() {
+    use infrazeug_sbom::model::{PROP_DISTRO, PROP_HELM_RELEASE};
+    let parent = tempfile::Builder::new()
+        .prefix("my store ")
+        .tempdir()
+        .unwrap();
+    let store = Store::new(parent.path());
+    let mut image = Component {
+        kind: ComponentKind::ContainerImage,
+        name: "shop/php".into(),
+        version: Some("8.2".into()),
+        purl: "pkg:oci/php@sha256%3Adef".into(),
+        arch: None,
+        digest: Some("sha256:def".into()),
+        properties: BTreeMap::from([
+            (PROP_DISTRO.to_string(), "debian-11".to_string()),
+            (PROP_HELM_RELEASE.to_string(), "web/shop".to_string()),
+        ]),
+        children: vec![pkg("libssl1.1", "1.1.1w-0", "openssl")],
+    };
+    image.children[0].version = Some("1.1.1w-0".into());
+    let sbom = Sbom {
+        machine: "web-1".into(),
+        generated_at: None,
+        distro: Some(Distro {
+            id: "debian".into(),
+            version_id: Some("12".into()),
+            pretty_name: None,
+            id_like: vec![],
+        }),
+        components: vec![image],
+    };
+    let snap = store
+        .save_at(
+            "web-1",
+            &cyclonedx::render(&sbom, false),
+            UNIX_EPOCH + Duration::from_secs(1_790_000_000),
+        )
+        .unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let query = Query {
+        ecosystem: "Debian:11".into(),
+        name: "openssl".into(),
+        version: "1.1.1w-0".into(),
+    };
+    cache_hit(cache.path(), &query, "DSA-OLD", "HIGH", "CVE-2024-9");
+    let e = Env {
+        _store_dir: parent,
+        store,
+        cache_dir: cache,
+        snapshot: snap.path,
+    };
+    let ae = env(&e, closed_url());
+    let (r, out) = run(&e, &ae, &["--offline"]);
+    assert!(matches!(r, Err(SbomCliError::ActiveFindings(1))), "{r:?}");
+    assert!(out.contains("VIA"), "{out}");
+    assert!(out.contains("shop/php:8.2 (helm web/shop)"), "{out}");
+
+    let (_, out) = run(&e, &ae, &["--offline", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["machines"][0]["findings"][0]["via"],
+        "shop/php:8.2 (helm web/shop)"
+    );
+
+    let (_, out) = run(&e, &ae, &["--offline", "--format", "sarif"]);
+    let s: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let uri = s["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]
+        ["uri"]
+        .as_str()
+        .unwrap();
+    assert!(
+        uri.starts_with("file:///") && uri.contains("my%20store%20"),
+        "{uri}"
     );
 }
 

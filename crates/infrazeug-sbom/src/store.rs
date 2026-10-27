@@ -284,11 +284,11 @@ pub fn write_repo_copy_as(
 ) -> Result<PathBuf> {
     io(dir, std::fs::create_dir_all(dir))?;
     let path = dir.join(format!("{}{}", sanitize(machine), format.repo_suffix()));
+    remove_stale_repo_copy(dir, machine, format);
     if std::fs::read_to_string(&path).is_ok_and(|cur| cur == body) {
         return Ok(path);
     }
     write_atomic(&path, body)?;
-    remove_stale_repo_copy(dir, machine, format);
     Ok(path)
 }
 
@@ -320,6 +320,18 @@ mod tests {
         super::write_repo_copy(d.path(), "m2", "{}\n").unwrap();
         super::write_repo_copy_as(d.path(), "m1", crate::SbomFormat::Spdx, "{}\n").unwrap();
         assert!(d.path().join("m2.cdx.json").exists());
+    }
+
+    #[test]
+    fn stale_copy_is_removed_even_when_current_copy_is_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        let cdx = d.path().join("m1.cdx.json");
+        let spdx = d.path().join("m1.spdx.json");
+        super::write_repo_copy_as(d.path(), "m1", crate::SbomFormat::Spdx, "{}\n").unwrap();
+        // A leftover from an earlier format, with the current copy already in place.
+        std::fs::write(&cdx, "{}\n").unwrap();
+        super::write_repo_copy_as(d.path(), "m1", crate::SbomFormat::Spdx, "{}\n").unwrap();
+        assert!(spdx.exists() && !cdx.exists());
     }
 
     #[test]

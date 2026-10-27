@@ -589,9 +589,9 @@ async fn scan_one(
         },
         commands::SCAN_NO_CONTAINERD => ScanOutcome::NoContainerd,
         commands::SCAN_IMAGE_ABSENT => ScanOutcome::Absent,
-        commands::SCAN_CONTAINERD_UNREACHABLE => ScanOutcome::Unreachable(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ),
+        commands::SCAN_CONTAINERD_UNREACHABLE => {
+            ScanOutcome::Unreachable(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
         code => ScanOutcome::Failed(format!(
             "exit {code}: {}",
             String::from_utf8_lossy(&out.stderr).trim()
@@ -963,6 +963,11 @@ fn is_assign(t: &str) -> bool {
 fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
     if flag.contains('=') {
         return false;
+    }
+    // Combined short flags such as `sudo -iu deploy`: the last letter decides.
+    if wrapper == "sudo" && flag.len() > 2 && !flag.starts_with("--") {
+        let last = flag.chars().last().expect("non-empty");
+        return wrapper_flag_takes_value(wrapper, &format!("-{last}"));
     }
     match wrapper {
         "sudo" => matches!(
@@ -1364,6 +1369,19 @@ mod tests {
         assert_eq!(
             ctx_from_tokens(&t("sudo -u deploy helm upgrade x")),
             helm("sudo -u deploy helm")
+        );
+        // Combined short flags: `-iu` ends in a value flag.
+        assert_eq!(
+            ctx_from_tokens(&t("sudo -iu deploy helm list")),
+            helm("sudo -iu deploy helm")
+        );
+        assert_eq!(
+            ctx_from_tokens(&t("sudo -Eu deploy kubectl get pods")),
+            Some(KubeCtx::Kubectl(t("sudo -Eu deploy kubectl")))
+        );
+        assert_eq!(
+            ctx_from_tokens(&t("sudo -Ei helm list")),
+            helm("sudo -Ei helm")
         );
         assert_eq!(
             ctx_from_tokens(&t("env -u FOO KUBECONFIG=/k helm list")),

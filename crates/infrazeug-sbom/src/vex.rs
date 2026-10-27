@@ -1,7 +1,10 @@
 //! CycloneDX 1.6 VEX side file for an audited snapshot.
 //!
-//! Active findings are `in_triage`; suppressed ones are `not_affected` with
-//! the ignore reason as detail. `affects` points at the `bom-ref` of the
+//! One entry per vulnerability id. Active findings are `in_triage`; suppressed
+//! ones are `not_affected` with the ignore reason as detail. When one id is
+//! active on some components and suppressed on others, the entry is
+//! `in_triage` and each `affects` item carries its own state in the
+//! `infrazeug:analysis` property. `affects` points at the `bom-ref` of the
 //! component in the snapshot, which stays untouched.
 
 use serde_json::{json, Value};
@@ -10,45 +13,64 @@ use crate::audit::{Finding, MachineReport};
 
 /// Render the VEX document for `report`. `timestamp` is RFC 3339.
 pub fn render(report: &MachineReport, timestamp: &str) -> String {
-    let mut ids: Vec<(&str, bool)> = report
-        .findings
-        .iter()
-        .map(|f| (f.id.as_str(), f.suppressed.is_some()))
-        .collect();
+    let mut ids: Vec<&str> = report.findings.iter().map(|f| f.id.as_str()).collect();
     ids.sort();
     ids.dedup();
     let vulns: Vec<Value> = ids
         .iter()
-        .map(|(id, suppressed)| {
-            let group: Vec<&Finding> = report
-                .findings
+        .map(|id| {
+            let group: Vec<&Finding> = report.findings.iter().filter(|f| f.id == *id).collect();
+            // Prefer an active finding as the source of the shared fields.
+            let first = group
                 .iter()
-                .filter(|f| f.id == *id && f.suppressed.is_some() == *suppressed)
-                .collect();
-            let first = group[0];
+                .find(|f| f.suppressed.is_none())
+                .unwrap_or(&group[0]);
             let mut rating = json!({
                 "source": {"name": "OSV", "url": format!("https://osv.dev/vulnerability/{id}")},
                 "severity": first.severity.label(),
             });
             if let Some(s) = first.score {
                 rating["score"] = json!(s);
-                rating["method"] = json!("CVSSv31");
+                rating["method"] = json!(first.method.unwrap_or("CVSSv31"));
             }
-            let analysis = if *suppressed {
-                json!({"state": "not_affected", "detail": first.suppressed})
+            let all_suppressed = group.iter().all(|f| f.suppressed.is_some());
+            let analysis = if all_suppressed {
+                json!({"state": "not_affected", "detail": group[0].suppressed})
             } else {
                 json!({"state": "in_triage"})
             };
-            let mut refs: Vec<&str> = group.iter().map(|f| f.bom_ref.as_str()).collect();
-            refs.sort();
-            refs.dedup();
+            let mut refs: Vec<(&str, &Finding)> =
+                group.iter().map(|f| (f.bom_ref.as_str(), *f)).collect();
+            refs.sort_by_key(|(r, f)| (*r, f.suppressed.is_some()));
+            refs.dedup_by_key(|(r, _)| *r);
+            let affects: Vec<Value> = refs
+                .iter()
+                .map(|(r, f)| {
+                    let state = if f.suppressed.is_some() {
+                        "not_affected"
+                    } else {
+                        "in_triage"
+                    };
+                    let mut a = json!({
+                        "ref": r,
+                        "properties": [{"name": "infrazeug:analysis", "value": state}],
+                    });
+                    if let Some(reason) = &f.suppressed {
+                        a["properties"]
+                            .as_array_mut()
+                            .expect("array")
+                            .push(json!({"name": "infrazeug:reason", "value": reason}));
+                    }
+                    a
+                })
+                .collect();
             let mut v = json!({
                 "id": id,
                 "source": {"name": "OSV", "url": format!("https://osv.dev/vulnerability/{id}")},
                 "ratings": [rating],
                 "description": first.summary,
                 "analysis": analysis,
-                "affects": refs.iter().map(|r| json!({"ref": r})).collect::<Vec<_>>(),
+                "affects": affects,
             });
             if let Some(fix) = &first.fixed {
                 v["recommendation"] = json!(format!("Upgrade to {fix}"));

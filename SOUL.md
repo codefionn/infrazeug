@@ -1567,7 +1567,8 @@ Anything not listed (SSH, agents, build, vault, MCP, emulation, pull) is deferre
 - **Shamir secret sharing:** deferred; revisit if a real "no single device can read alone" requirement appears.
 - **Git plan-store backend:** deferred to v1.1 (signed commits offer a nice audit trail but add a binary dep).
 - **SBOM in pull mode:** deferred. Snapshots are collected after push-mode applies only.
-- **Image layer scanning:** deferred. Images are recorded by reference and digest and audited as unchecked.
+- **NVD/CPE matching for runtimes:** deferred. Runtimes found in images (PHP, Node, Python, Go, Ruby, Java) are recorded with a CPE but audited as unchecked, because OSV has no advisories for them.
+- **Go binary buildinfo scanning in images:** deferred. Image scans read distro packages, lockfiles and runtime variables, not the module lists embedded in Go binaries.
 - **Ubuntu and RHEL OSV coverage:** the ecosystem mapping is best effort. Ubuntu release labels and the bare `Red Hat` ecosystem may return nothing for packages that do have advisories.
 - **API stability:** at 1.0 we lock `Machine`, `Node`, `NodeMethod`, `ShellOp`, `Transport`, `Scheduler` trait, vault envelope format, sealed-plan envelope, `Plan` CBOR schema. Everything else `0.x` until M6.
 

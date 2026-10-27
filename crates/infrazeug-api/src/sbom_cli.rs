@@ -764,7 +764,7 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-fn finding_row(f: &Finding, reason: bool) -> Vec<String> {
+fn finding_row(f: &Finding, reason: bool, via: bool) -> Vec<String> {
     let mut r = vec![
         f.machine.clone(),
         f.name.clone(),
@@ -777,6 +777,9 @@ fn finding_row(f: &Finding, reason: bool) -> Vec<String> {
         },
         f.fixed.clone().unwrap_or_else(|| "-".into()),
     ];
+    if via {
+        r.push(f.via.clone().unwrap_or_else(|| "-".into()));
+    }
     if reason {
         r.push(f.suppressed.clone().unwrap_or_default());
     }
@@ -799,21 +802,29 @@ fn audit_table(reports: &[MachineReport], min: Severity) -> String {
     let head = [
         "MACHINE", "PACKAGE", "VERSION", "VULN", "CVE", "SEVERITY", "FIXED",
     ];
+    let via = active.iter().chain(&suppressed).any(|f| f.via.is_some());
+    let mut head = head.to_vec();
+    if via {
+        head.push("VIA");
+    }
     if active.is_empty() {
         s.push_str(&format!(
             "no active vulnerabilities at or above {}\n",
             min.label()
         ));
     } else {
-        let rows: Vec<Vec<String>> = active.iter().map(|f| finding_row(f, false)).collect();
-        let mut h = head.to_vec();
+        let rows: Vec<Vec<String>> = active.iter().map(|f| finding_row(f, false, via)).collect();
+        let mut h = head.clone();
         h.push("SUMMARY");
         s.push_str(&table(&h, &rows));
     }
     if !suppressed.is_empty() {
         s.push_str("\nsuppressed:\n");
-        let rows: Vec<Vec<String>> = suppressed.iter().map(|f| finding_row(f, true)).collect();
-        let mut h = head.to_vec();
+        let rows: Vec<Vec<String>> = suppressed
+            .iter()
+            .map(|f| finding_row(f, true, via))
+            .collect();
+        let mut h = head.clone();
         h.extend(["REASON", "SUMMARY"]);
         s.push_str(&table(&h, &rows));
     }

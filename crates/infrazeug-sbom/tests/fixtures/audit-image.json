@@ -1,0 +1,79 @@
+{
+  "machines": [
+    {
+      "counts": {
+        "active": 3,
+        "suppressed": 0,
+        "unchecked": 2
+      },
+      "findings": [
+        {
+          "aliases": [
+            "CVE-2023-0001"
+          ],
+          "fixed": null,
+          "id": "NPM-1",
+          "package": "lodash",
+          "purl": "pkg:npm/lodash@4.17.0",
+          "score": 9.8,
+          "severity": "critical",
+          "summary": "NPM-1 summary",
+          "version": "4.17.0",
+          "via": "shop/php:8.2-fpm (helm web/shop)"
+        },
+        {
+          "aliases": [
+            "CVE-2023-0001"
+          ],
+          "fixed": null,
+          "id": "PKG-1",
+          "package": "monolog/monolog",
+          "purl": "pkg:composer/monolog/monolog@3.0.0",
+          "score": 9.8,
+          "severity": "critical",
+          "summary": "PKG-1 summary",
+          "version": "3.0.0",
+          "via": "shop/php:8.2-fpm (helm web/shop)"
+        },
+        {
+          "aliases": [
+            "CVE-2023-0001"
+          ],
+          "fixed": null,
+          "id": "DSA-OLD",
+          "package": "openssl",
+          "purl": "pkg:deb/debian/openssl@1.1.1w-0?distro=debian-11",
+          "score": 9.8,
+          "severity": "critical",
+          "summary": "DSA-OLD summary",
+          "version": "1.1.1w-0",
+          "via": "shop/php:8.2-fpm (helm web/shop)"
+        }
+      ],
+      "machine": "web-1",
+      "path": "store/web-1/x.cdx.json",
+      "snapshot": "20261027T101500Z",
+      "suppressed": [],
+      "unchecked": [
+        {
+          "name": "shop/php",
+          "purl": "pkg:oci/php@sha256%3Adef",
+          "reason": "container image: no OSV ecosystem (contents are audited as nested components)",
+          "type": "image",
+          "version": "8.2-fpm"
+        },
+        {
+          "name": "php",
+          "purl": "pkg:generic/php@8.2.20",
+          "reason": "runtime: no OSV advisories (CPE recorded, not matched)",
+          "type": "app",
+          "version": "8.2.20",
+          "via": "shop/php:8.2-fpm (helm web/shop)"
+        }
+      ]
+    }
+  ],
+  "min_severity": "low",
+  "schema": "infrazeug-sbom-audit/1",
+  "source": "osv.dev"
+}

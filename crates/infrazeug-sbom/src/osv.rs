@@ -18,6 +18,8 @@ pub const DEFAULT_URL: &str = "https://api.osv.dev";
 pub const URL_ENV: &str = "INFRAZEUG_OSV_URL";
 /// OSV rejects `querybatch` requests with more queries than this.
 pub const MAX_BATCH: usize = 1000;
+/// Vulnerability detail requests in flight at once.
+pub const VULN_CONCURRENCY: usize = 8;
 
 /// One package version to look up. Deduplicated by all three fields.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -238,22 +240,32 @@ pub async fn resolve(
         .flatten()
         .map(|r| (r.id.clone(), r.modified.clone()))
         .collect();
+    let mut missing: Vec<VulnRef> = Vec::new();
     for (id, modified) in wanted {
         let r = VulnRef { id, modified };
-        let detail = match cache.get_vuln(&r) {
-            Some(d) => d,
-            None => match client {
-                Some(c) => {
-                    let d = c.vuln(&r.id).await?;
-                    if let Err(e) = cache.put_vuln(&r, &d) {
-                        warnings.push(format!("osv cache: {e}"));
-                    }
-                    d
-                }
-                None => continue,
-            },
-        };
-        details.insert(r, detail);
+        match cache.get_vuln(&r) {
+            Some(d) => {
+                details.insert(r, d);
+            }
+            None => missing.push(r),
+        }
+    }
+    if let Some(c) = client {
+        use futures::stream::{StreamExt, TryStreamExt};
+        let fetched: Vec<(VulnRef, Value)> = futures::stream::iter(missing)
+            .map(|r| async move {
+                let d = c.vuln(&r.id).await?;
+                Ok::<_, Error>((r, d))
+            })
+            .buffer_unordered(VULN_CONCURRENCY)
+            .try_collect()
+            .await?;
+        for (r, d) in fetched {
+            if let Err(e) = cache.put_vuln(&r, &d) {
+                warnings.push(format!("osv cache: {e}"));
+            }
+            details.insert(r, d);
+        }
     }
     let mut out = Answers::new();
     for q in unique {

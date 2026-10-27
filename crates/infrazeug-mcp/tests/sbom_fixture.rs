@@ -74,20 +74,38 @@ async fn sbom_tools_and_resources_work_offline() -> anyhow::Result<()> {
 
     // Query: every hit is from machine web; a bad type is invalid params.
     let q = client
-        .call_tool(CallToolRequestParams::new("sbom_query").with_arguments(args(json!({
-            "pattern": "*", "machine": "web", "type": "os"
-        }))))
+        .call_tool(
+            CallToolRequestParams::new("sbom_query").with_arguments(args(json!({
+                "pattern": "*", "machine": "web", "type": "os"
+            }))),
+        )
         .await?;
-    let hits = q.structured_content.unwrap()["hits"].as_array().unwrap().clone();
+    let hits = q.structured_content.unwrap()["hits"]
+        .as_array()
+        .unwrap()
+        .clone();
     assert!(!hits.is_empty());
-    assert!(hits.iter().all(|h| h["machine"] == "web" && h["component"]["type"] == "os"));
+    assert!(hits
+        .iter()
+        .all(|h| h["machine"] == "web" && h["component"]["type"] == "os"));
     assert!(client
-        .call_tool(CallToolRequestParams::new("sbom_query").with_arguments(args(json!({
-            "pattern": "*", "type": "zip"
-        }))))
+        .call_tool(
+            CallToolRequestParams::new("sbom_query").with_arguments(args(json!({
+                "pattern": "*", "type": "zip"
+            })))
+        )
         .await
         .is_err());
 
+    // An expired suppression in ./.infrazeug/sbom-ignore.toml must reach the
+    // caller as a warning in the audit JSON.
+    let orig_cwd = std::env::current_dir()?;
+    std::fs::create_dir_all(base.join(".infrazeug"))?;
+    std::fs::write(
+        base.join(".infrazeug/sbom-ignore.toml"),
+        "[[ignore]]\nid = \"CVE-2000-0001\"\nreason = \"old\"\nexpires = \"2001-01-01\"\n",
+    )?;
+    std::env::set_current_dir(&base)?;
     // Audit with an empty cache and a dead OSV URL: unchecked, not an error.
     let a = client
         .call_tool(CallToolRequestParams::new("sbom_audit").with_arguments(args(json!({}))))
@@ -95,6 +113,14 @@ async fn sbom_tools_and_resources_work_offline() -> anyhow::Result<()> {
     assert_ne!(a.is_error, Some(true));
     let report = a.structured_content.unwrap();
     assert_eq!(report["offline"], true);
+    std::env::set_current_dir(&orig_cwd)?;
+    let warnings = report["warnings"].as_array().expect("warnings array");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("expired")),
+        "{warnings:?}"
+    );
     let m = &report["machines"][0];
     assert_eq!(m["counts"]["active"], 0);
     let unchecked = m["unchecked"].as_array().unwrap();
@@ -110,9 +136,11 @@ async fn sbom_tools_and_resources_work_offline() -> anyhow::Result<()> {
         .any(|e| e.file_name().to_string_lossy().ends_with(".vex.json"));
     assert!(!vex);
     assert!(client
-        .call_tool(CallToolRequestParams::new("sbom_audit").with_arguments(args(json!({
-            "min_severity": "bogus"
-        }))))
+        .call_tool(
+            CallToolRequestParams::new("sbom_audit").with_arguments(args(json!({
+                "min_severity": "bogus"
+            })))
+        )
         .await
         .is_err());
 

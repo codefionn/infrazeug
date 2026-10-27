@@ -14,6 +14,31 @@ fn level(s: Severity) -> &'static str {
     }
 }
 
+/// `file://` URI for `path`, made absolute against the current directory and
+/// percent-encoded (everything except unreserved characters and `/`).
+pub fn file_uri(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    let raw = abs.to_string_lossy();
+    let mut out = String::from("file://");
+    if !raw.starts_with('/') {
+        out.push('/');
+    }
+    for b in raw.replace('\\', "/").bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 /// One rule per vulnerability id, one result per finding at or above `min`.
 /// Suppressed findings stay in with a `suppressions` entry.
 pub fn render(reports: &[MachineReport], min: Severity) -> Value {
@@ -55,6 +80,9 @@ pub fn render(reports: &[MachineReport], min: Severity) -> Value {
                 "{} {} on {} is affected by {}",
                 f.name, ver, f.machine, f.id
             );
+            if let Some(via) = &f.via {
+                text.push_str(&format!(" via {via}"));
+            }
             if let Some(fix) = &f.fixed {
                 text.push_str(&format!(" (fixed in {fix})"));
             }
@@ -64,7 +92,7 @@ pub fn render(reports: &[MachineReport], min: Severity) -> Value {
                 "level": level(f.severity),
                 "message": {"text": text},
                 "locations": [{
-                    "physicalLocation": {"artifactLocation": {"uri": r.path}},
+                    "physicalLocation": {"artifactLocation": {"uri": file_uri(&r.path)}},
                     "logicalLocations": [{
                         "name": f.purl,
                         "fullyQualifiedName": format!("{}/{}", f.machine, f.purl),

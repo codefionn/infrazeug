@@ -11,9 +11,12 @@ use std::collections::BTreeSet;
 use serde_json::{json, Value};
 
 use crate::cvss;
-use crate::cyclonedx::component_refs;
+use crate::cyclonedx::{ref_tree, RefNode};
 use crate::ignore::Ignore;
-use crate::model::{Component, ComponentKind, Distro, Sbom};
+use crate::model::{
+    Component, ComponentKind, Distro, Sbom, PROP_CPE, PROP_DISTRO, PROP_HELM_RELEASE,
+    PROP_IMAGE_UNCHECKED, PROP_OSV_ECOSYSTEM, PROP_OSV_NAME,
+};
 use crate::osv::{self, Answers, Query};
 use crate::packages::{SOURCE_NAME, SOURCE_VERSION};
 
@@ -99,6 +102,20 @@ impl Severity {
 /// Severity of an OSV advisory: CVSS v3 vector first, then the database's own
 /// label, then the ecosystem's label, else unknown.
 pub fn severity_of(v: &Value) -> (Severity, Option<f64>) {
+    let (s, score, _) = severity_detail(v);
+    (s, score)
+}
+
+/// CycloneDX rating method for a CVSS v3 vector.
+fn method_of(vector: &str) -> &'static str {
+    if vector.starts_with("CVSS:3.0") {
+        "CVSSv3"
+    } else {
+        "CVSSv31"
+    }
+}
+
+fn severity_detail(v: &Value) -> (Severity, Option<f64>, Option<&'static str>) {
     let from_vector = v
         .get("severity")
         .and_then(Value::as_array)
@@ -106,9 +123,21 @@ pub fn severity_of(v: &Value) -> (Severity, Option<f64>) {
         .flatten()
         .filter(|s| s.get("type").and_then(Value::as_str) == Some("CVSS_V3"))
         .filter_map(|s| s.get("score").and_then(Value::as_str))
-        .find_map(cvss::base_score);
-    if let Some(score) = from_vector {
-        return (Severity::from_score(score), Some(score));
+        .find_map(|vec| cvss::base_score(vec).map(|sc| (sc, method_of(vec))));
+    if let Some((score, method)) = from_vector {
+        return (Severity::from_score(score), Some(score), Some(method));
+    }
+    // Non-CVSS entries such as {type: "Ubuntu", score: "medium"}.
+    let typed = v
+        .get("severity")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|s| s.get("type").and_then(Value::as_str) != Some("CVSS_V3"))
+        .filter_map(|s| s.get("score").and_then(Value::as_str))
+        .find_map(Severity::from_label);
+    if let Some(s) = typed {
+        return (s, None, None);
     }
     let label = |o: &Value| {
         ["severity", "urgency", "priority"].iter().find_map(|k| {
@@ -118,7 +147,7 @@ pub fn severity_of(v: &Value) -> (Severity, Option<f64>) {
         })
     };
     if let Some(s) = v.get("database_specific").and_then(label) {
-        return (s, None);
+        return (s, None, None);
     }
     for a in v
         .get("affected")
@@ -131,10 +160,10 @@ pub fn severity_of(v: &Value) -> (Severity, Option<f64>) {
             .and_then(label)
             .or_else(|| a.get("database_specific").and_then(label))
         {
-            return (s, None);
+            return (s, None, None);
         }
     }
-    (Severity::Unknown, None)
+    (Severity::Unknown, None, None)
 }
 
 /// One advisory as it applies to one queried package.
@@ -145,6 +174,8 @@ pub struct VulnInfo {
     pub summary: String,
     pub severity: Severity,
     pub score: Option<f64>,
+    /// CycloneDX rating method (`CVSSv3` or `CVSSv31`) when `score` is set.
+    pub method: Option<&'static str>,
     pub fixed: Option<String>,
 }
 
@@ -188,13 +219,14 @@ pub fn vuln_info(v: &Value, q: &Query) -> VulnInfo {
         })
         .find_map(|e| e.get("fixed").and_then(Value::as_str))
         .map(str::to_string);
-    let (severity, score) = severity_of(v);
+    let (severity, score, method) = severity_detail(v);
     VulnInfo {
         id: text("id").to_string(),
         aliases,
         summary: summary.to_string(),
         severity,
         score,
+        method,
         fixed,
     }
 }
@@ -204,6 +236,124 @@ pub fn vuln_info(v: &Value, q: &Query) -> VulnInfo {
 pub enum Target {
     Query(Query),
     Unchecked(String),
+}
+
+fn image_reason(c: &Component) -> String {
+    match c.properties.get(PROP_IMAGE_UNCHECKED) {
+        Some(note) if !note.is_empty() => {
+            format!("container image: contents not fully scanned ({note})")
+        }
+        _ if c.children.is_empty() && !c.properties.contains_key(PROP_DISTRO) => {
+            "container image: contents not scanned".into()
+        }
+        _ => "container image: no OSV ecosystem (contents are audited as nested components)".into(),
+    }
+}
+
+/// Packages with an explicit OSV mapping (lockfile packages) use it instead
+/// of the distro ecosystem.
+fn lockfile_target(c: &Component) -> Option<Target> {
+    let prop = |k: &str| c.properties.get(k).filter(|v| !v.is_empty());
+    let (e, n) = (prop(PROP_OSV_ECOSYSTEM)?, prop(PROP_OSV_NAME)?);
+    Some(match c.version.as_ref() {
+        Some(v) => Target::Query(Query {
+            ecosystem: e.clone(),
+            name: n.clone(),
+            version: v.clone(),
+        }),
+        None => Target::Unchecked("no version".into()),
+    })
+}
+
+/// Parse an `infrazeug:distro` value (`debian-12`, `alpine-3.19`, `arch`).
+pub fn parse_distro(s: &str) -> Distro {
+    if let Some((id, v)) = s.rsplit_once('-') {
+        if v.starts_with(|c: char| c.is_ascii_digit()) {
+            return Distro {
+                id: id.to_string(),
+                version_id: Some(v.to_string()),
+                ..Default::default()
+            };
+        }
+    }
+    Distro {
+        id: s.to_string(),
+        ..Default::default()
+    }
+}
+
+/// A component to audit, with the distro that applies to it and where it
+/// was found.
+struct Item<'a> {
+    c: &'a Component,
+    bom_ref: String,
+    distro: Option<Distro>,
+    /// Image (and helm release) or parent that contains the component.
+    via: Option<String>,
+}
+
+fn via_of(parent: &Component) -> String {
+    if parent.kind != ComponentKind::ContainerImage {
+        return parent.name.clone();
+    }
+    let mut s = match &parent.version {
+        Some(v) => format!("{}:{v}", parent.name),
+        None => parent.name.clone(),
+    };
+    if let Some(r) = parent
+        .properties
+        .get(PROP_HELM_RELEASE)
+        .filter(|r| !r.is_empty())
+    {
+        s.push_str(&format!(" (helm {r})"));
+    }
+    s
+}
+
+fn items(sbom: &Sbom) -> Vec<Item<'_>> {
+    fn walk<'a>(
+        nodes: Vec<RefNode<'a>>,
+        distro: &Option<Distro>,
+        via: &Option<String>,
+        out: &mut Vec<Item<'a>>,
+    ) {
+        for n in nodes {
+            out.push(Item {
+                c: n.component,
+                bom_ref: n.bom_ref,
+                distro: distro.clone(),
+                via: via.clone(),
+            });
+            let (d, v) = if n.component.kind == ComponentKind::ContainerImage {
+                (
+                    n.component
+                        .properties
+                        .get(PROP_DISTRO)
+                        .filter(|d| !d.is_empty())
+                        .map(|d| parse_distro(d)),
+                    Some(via_of(n.component)),
+                )
+            } else {
+                (
+                    distro.clone(),
+                    via.clone().or_else(|| Some(via_of(n.component))),
+                )
+            };
+            walk(n.children, &d, &v, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(ref_tree(sbom), &sbom.distro, &None, &mut out);
+    out
+}
+
+fn item_target(i: &Item<'_>) -> Target {
+    match (&i.distro, i.c.kind, i.via.is_some()) {
+        (None, ComponentKind::OsPackage, true) if lockfile_target(i.c).is_none() => {
+            Target::Unchecked("image distro unknown".into())
+        }
+        _ => target(i.distro.as_ref(), i.c),
+    }
 }
 
 /// Applications are audited through their explicit OSV mapping only.
@@ -220,6 +370,9 @@ fn application_target(c: &Component) -> Target {
             version: v.clone(),
         }),
         (Some(_), Some(_), None) => Target::Unchecked("no version".into()),
+        _ if c.properties.contains_key(PROP_CPE) => {
+            Target::Unchecked("runtime: no OSV advisories (CPE recorded, not matched)".into())
+        }
         _ => Target::Unchecked("application: no OSV mapping".into()),
     }
 }
@@ -230,11 +383,13 @@ pub fn target(distro: Option<&Distro>, c: &Component) -> Target {
         ComponentKind::HelmChart => {
             return Target::Unchecked("helm chart: no OSV ecosystem".into())
         }
-        ComponentKind::ContainerImage => {
-            return Target::Unchecked("container image: layers are not scanned".into())
-        }
+        ComponentKind::ContainerImage => return Target::Unchecked(image_reason(c)),
         ComponentKind::Application => return application_target(c),
-        ComponentKind::OsPackage => {}
+        ComponentKind::OsPackage => {
+            if let Some(t) = lockfile_target(c) {
+                return t;
+            }
+        }
     }
     let Some(d) = distro else {
         return Target::Unchecked("host distro unknown".into());
@@ -256,9 +411,9 @@ pub fn target(distro: Option<&Distro>, c: &Component) -> Target {
 
 /// Distinct queries `sbom` needs, sorted.
 pub fn queries(sbom: &Sbom) -> Vec<Query> {
-    component_refs(sbom)
-        .into_iter()
-        .filter_map(|(c, _)| match target(sbom.distro.as_ref(), c) {
+    items(sbom)
+        .iter()
+        .filter_map(|i| match item_target(i) {
             Target::Query(q) => Some(q),
             Target::Unchecked(_) => None,
         })
@@ -279,10 +434,15 @@ pub struct Finding {
     pub aliases: Vec<String>,
     pub severity: Severity,
     pub score: Option<f64>,
+    /// See [`VulnInfo::method`].
+    pub method: Option<&'static str>,
     pub fixed: Option<String>,
     pub summary: String,
     /// Reason of the suppressing ignore entry.
     pub suppressed: Option<String>,
+    /// Image (with helm release) or parent component that contains the
+    /// package; `None` for packages of the host itself.
+    pub via: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -292,6 +452,8 @@ pub struct Unchecked {
     pub version: Option<String>,
     pub purl: String,
     pub reason: String,
+    /// Same as [`Finding::via`].
+    pub via: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -337,8 +499,11 @@ pub fn audit(
 ) -> MachineReport {
     let mut findings = Vec::new();
     let mut unchecked = Vec::new();
-    for (c, bom_ref) in component_refs(sbom) {
-        let reason = match target(sbom.distro.as_ref(), c) {
+    for item in items(sbom) {
+        let Item {
+            c, bom_ref, via, ..
+        } = &item;
+        let reason = match item_target(&item) {
             Target::Unchecked(r) => r,
             Target::Query(q) => match answers.get(&q) {
                 Some(Some(vulns)) => {
@@ -350,6 +515,7 @@ pub fn audit(
                         findings.push(Finding {
                             machine: sbom.machine.clone(),
                             bom_ref: bom_ref.clone(),
+                            via: via.clone(),
                             name: c.name.clone(),
                             version: c.version.clone(),
                             purl: c.purl.clone(),
@@ -357,6 +523,7 @@ pub fn audit(
                             aliases: info.aliases,
                             severity: info.severity,
                             score: info.score,
+                            method: info.method,
                             fixed: info.fixed,
                             summary: info.summary,
                             suppressed,
@@ -373,6 +540,7 @@ pub fn audit(
             version: c.version.clone(),
             purl: c.purl.clone(),
             reason,
+            via: via.clone(),
         });
     }
     findings.sort_by(|a, b| {
@@ -426,6 +594,9 @@ fn finding_json(f: &Finding) -> Value {
     if let Some(r) = &f.suppressed {
         v["reason"] = json!(r);
     }
+    if let Some(via) = &f.via {
+        v["via"] = json!(via);
+    }
     v
 }
 
@@ -447,7 +618,8 @@ pub fn to_json(reports: &[MachineReport], min: Severity) -> Value {
                 },
                 "findings": active.iter().map(|f| finding_json(f)).collect::<Vec<_>>(),
                 "suppressed": suppressed.iter().map(|f| finding_json(f)).collect::<Vec<_>>(),
-                "unchecked": r.unchecked.iter().map(|u| json!({
+                "unchecked": r.unchecked.iter().map(|u| {
+                    let mut o = json!({
                     "type": match u.kind {
                         ComponentKind::OsPackage => "os",
                         ComponentKind::HelmChart => "helm",
@@ -458,7 +630,12 @@ pub fn to_json(reports: &[MachineReport], min: Severity) -> Value {
                     "version": u.version,
                     "purl": u.purl,
                     "reason": u.reason,
-                })).collect::<Vec<_>>(),
+                    });
+                    if let Some(via) = &u.via {
+                        o["via"] = json!(via);
+                    }
+                    o
+                }).collect::<Vec<_>>(),
             })
         })
         .collect();

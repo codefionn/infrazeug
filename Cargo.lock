@@ -3122,6 +3122,7 @@ name = "infrazeug-sbom"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "futures",
  "hex",
  "regex",
  "reqwest 0.12.28",

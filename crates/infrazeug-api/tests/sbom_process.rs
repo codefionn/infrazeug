@@ -1,5 +1,9 @@
 //! Real-process exit codes for `sbom`: the in-process tests cannot see
 //! `process::exit`.
+//!
+//! Needs the test-only binary: `cargo test -p infrazeug-api --features sbom-probe`.
+
+#![cfg(feature = "sbom-probe")]
 
 use std::process::Command;
 

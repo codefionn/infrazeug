@@ -2,6 +2,7 @@
 //! TTL and offline behaviour, plus report formats built from canned answers.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -20,6 +21,8 @@ use serde_json::{json, Value};
 struct Mock {
     batches: Mutex<Vec<Value>>,
     vuln_gets: Mutex<Vec<String>>,
+    in_flight: AtomicUsize,
+    max_in_flight: AtomicUsize,
 }
 
 struct Server {
@@ -29,6 +32,22 @@ struct Server {
 }
 
 fn vuln_doc(id: &str) -> Value {
+    if id == "UBU-1" {
+        return json!({
+            "id": id,
+            "summary": "ubuntu rated",
+            "modified": "2026-01-01T00:00:00Z",
+            "severity": [{"type": "Ubuntu", "score": "medium"}],
+        });
+    }
+    if id == "V30-1" {
+        return json!({
+            "id": id,
+            "summary": "v3.0 vector",
+            "modified": "2026-01-01T00:00:00Z",
+            "severity": [{"type": "CVSS_V3", "score": "CVSS:3.0/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],
+        });
+    }
     json!({
         "id": id,
         "aliases": ["CVE-2023-0001"],
@@ -56,10 +75,19 @@ fn server() -> Server {
             .unwrap()
             .iter()
             .map(|q| {
-                match (
-                    q["package"]["name"].as_str().unwrap(),
-                    q["page_token"].as_str(),
-                ) {
+                let eco = q["package"]["ecosystem"].as_str().unwrap_or("");
+                let name = q["package"]["name"].as_str().unwrap();
+                let hit =
+                    |id: &str| json!({"vulns": [{"id": id, "modified": "2026-01-01T00:00:00Z"}]});
+                if name.starts_with("many") {
+                    return hit(&format!("MANY-{name}"));
+                }
+                match (name, q["page_token"].as_str()) {
+                    ("openssl", _) if eco == "Debian:11" => hit("DSA-OLD"),
+                    ("monolog/monolog", _) if eco == "Packagist" => hit("PKG-1"),
+                    ("lodash", _) if eco == "npm" => hit("NPM-1"),
+                    ("ubuntu-thing", _) => hit("UBU-1"),
+                    ("v30-thing", _) => hit("V30-1"),
                     ("paged", None) => json!({
                         "vulns": [{"id": "PAGED-1", "modified": "2026-01-01T00:00:00Z"}],
                         "next_page_token": "t1",
@@ -78,6 +106,10 @@ fn server() -> Server {
     }
     async fn vuln(State(m): State<Arc<Mock>>, Path(id): Path<String>) -> Json<Value> {
         m.vuln_gets.lock().unwrap().push(id.clone());
+        let now = m.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        m.max_in_flight.fetch_max(now, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        m.in_flight.fetch_sub(1, Ordering::SeqCst);
         Json(vuln_doc(&id))
     }
     let app = Router::new()
@@ -183,7 +215,7 @@ fn offline_uses_cache_at_any_age_and_never_connects() {
     // A listener nobody accepts from: any connection attempt would queue here.
     let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     trap.set_nonblocking(true).unwrap();
-    let _ = trap.local_addr().unwrap();
+    let trap_addr = trap.local_addr().unwrap();
     let (a, _) = osv::resolve_blocking(&qs, None, &cache, 1000 + 100 * QUERY_TTL_SECS).unwrap();
     assert!(a[&qs[0]].is_some(), "stale cache still answers offline");
     assert!(a[&qs[1]].is_none(), "uncached query stays unanswered");
@@ -192,6 +224,10 @@ fn offline_uses_cache_at_any_age_and_never_connects() {
         trap.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
     );
+    // The trap is live: a connection to its address would have shown up.
+    let _probe = std::net::TcpStream::connect(trap_addr).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(trap.accept().is_ok(), "trap accepts connections");
 }
 
 #[test]
@@ -407,8 +443,12 @@ fn sarif_is_structurally_valid() {
         let loc = &r["locations"][0];
         assert_eq!(
             loc["physicalLocation"]["artifactLocation"]["uri"],
-            "store/web-1/20261027T101500Z.cdx.json"
+            sarif::file_uri("store/web-1/20261027T101500Z.cdx.json")
         );
+        assert!(loc["physicalLocation"]["artifactLocation"]["uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("file:///"));
         let l = &loc["logicalLocations"][0];
         assert!(l["fullyQualifiedName"]
             .as_str()
@@ -494,4 +534,297 @@ fn vex_side_file_leaves_snapshot_alone_and_follows_retention() {
     std::fs::write(&orphan, "{}").unwrap();
     store.save_at("web-1", &body, at(30)).unwrap();
     assert!(!orphan.exists());
+}
+
+fn mapped(
+    kind: ComponentKind,
+    name: &str,
+    ver: &str,
+    purl: &str,
+    eco: &str,
+    osv: &str,
+) -> Component {
+    let mut properties = BTreeMap::new();
+    properties.insert(
+        infrazeug_sbom::model::PROP_OSV_ECOSYSTEM.to_string(),
+        eco.to_string(),
+    );
+    properties.insert(
+        infrazeug_sbom::model::PROP_OSV_NAME.to_string(),
+        osv.to_string(),
+    );
+    Component {
+        kind,
+        name: name.into(),
+        version: Some(ver.into()),
+        purl: purl.into(),
+        arch: None,
+        digest: None,
+        properties,
+        children: Vec::new(),
+    }
+}
+
+/// A host with a php-like image: Debian 11 packages, a composer package, an
+/// npm package, the PHP runtime (CPE only) and a Go binary with a mapping.
+fn php_sbom() -> Sbom {
+    use infrazeug_sbom::model::{PROP_CPE, PROP_DISTRO, PROP_HELM_RELEASE};
+    let mut php = Component {
+        kind: ComponentKind::Application,
+        name: "php".into(),
+        version: Some("8.2.20".into()),
+        purl: "pkg:generic/php@8.2.20".into(),
+        arch: None,
+        digest: None,
+        properties: BTreeMap::new(),
+        children: Vec::new(),
+    };
+    php.properties.insert(
+        PROP_CPE.into(),
+        "cpe:2.3:a:php:php:8.2.20:*:*:*:*:*:*:*".into(),
+    );
+    let mut ssl = pkg("openssl", "1.1.1w-0", Some(("openssl", "1.1.1w-0")));
+    ssl.purl = "pkg:deb/debian/openssl@1.1.1w-0?distro=debian-11".into();
+    let go = mapped(
+        ComponentKind::Application,
+        "tool",
+        "1.30.4",
+        "pkg:generic/tool@1.30.4",
+        "Go",
+        "github.com/example/tool",
+    );
+    let mut image = Component {
+        kind: ComponentKind::ContainerImage,
+        name: "shop/php".into(),
+        version: Some("8.2-fpm".into()),
+        purl: "pkg:oci/php@sha256%3Adef".into(),
+        arch: None,
+        digest: Some("sha256:def".into()),
+        properties: BTreeMap::new(),
+        children: vec![
+            ssl,
+            mapped(
+                ComponentKind::OsPackage,
+                "monolog/monolog",
+                "3.0.0",
+                "pkg:composer/monolog/monolog@3.0.0",
+                "Packagist",
+                "monolog/monolog",
+            ),
+            mapped(
+                ComponentKind::OsPackage,
+                "lodash",
+                "4.17.0",
+                "pkg:npm/lodash@4.17.0",
+                "npm",
+                "lodash",
+            ),
+            php,
+            go,
+        ],
+    };
+    image
+        .properties
+        .insert(PROP_DISTRO.into(), "debian-11".into());
+    image
+        .properties
+        .insert(PROP_HELM_RELEASE.into(), "web/shop".into());
+    let mut sbom = fixture_sbom();
+    sbom.components = vec![pkg("curl", "7.88.1-10", Some(("curl", "7.88.1-10"))), image];
+    sbom
+}
+
+fn audit_php(s: &Server, ig: &Ignore) -> (audit::MachineReport, Vec<Value>) {
+    let sbom = php_sbom();
+    let d = tempfile::tempdir().unwrap();
+    let qs = audit::queries(&sbom);
+    let (answers, _) =
+        osv::resolve_blocking(&qs, Some(&s.url), &Cache::new(d.path()), 1000).unwrap();
+    let r = audit::audit(
+        &sbom,
+        "20261027T101500Z",
+        "store/web-1/x.cdx.json",
+        &answers,
+        ig,
+    );
+    let sent = s.mock.batches.lock().unwrap().clone();
+    (r, sent)
+}
+
+#[test]
+fn image_findings_use_image_distro_lockfile_ecosystems_and_show_via() {
+    let s = server();
+    let (r, sent) = audit_php(&s, &Ignore::default());
+    let mut queried: Vec<(String, String, String)> = sent
+        .iter()
+        .flat_map(|b| b["queries"].as_array().unwrap().clone())
+        .map(|q| {
+            (
+                q["package"]["ecosystem"].as_str().unwrap().to_string(),
+                q["package"]["name"].as_str().unwrap().to_string(),
+                q["version"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    queried.sort();
+    let t = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+    assert_eq!(
+        queried,
+        [
+            t("Debian:11", "openssl", "1.1.1w-0"),
+            t("Debian:12", "curl", "7.88.1-10"),
+            t("Go", "github.com/example/tool", "1.30.4"),
+            t("Packagist", "monolog/monolog", "3.0.0"),
+            t("npm", "lodash", "4.17.0"),
+        ]
+    );
+    let via = "shop/php:8.2-fpm (helm web/shop)";
+    let by = |id: &str| r.findings.iter().find(|f| f.id == id).unwrap();
+    assert_eq!(by("DSA-OLD").via.as_deref(), Some(via));
+    assert_eq!(by("PKG-1").via.as_deref(), Some(via));
+    assert_eq!(by("NPM-1").via.as_deref(), Some(via));
+    let host_findings = r.findings.iter().filter(|f| f.via.is_none()).count();
+    assert_eq!(host_findings, 0, "curl has no hits");
+    let php = r.unchecked.iter().find(|u| u.name == "php").unwrap();
+    assert!(php.reason.contains("no OSV advisories"), "{}", php.reason);
+    assert_eq!(php.via.as_deref(), Some(via));
+    let img = r
+        .unchecked
+        .iter()
+        .find(|u| u.kind == ComponentKind::ContainerImage)
+        .unwrap();
+    assert!(img.reason.contains("nested components"), "{}", img.reason);
+
+    let v = audit::to_json(&[r], Severity::Low);
+    golden(
+        "audit-image.json",
+        &(serde_json::to_string_pretty(&v).unwrap() + "\n"),
+    );
+}
+
+#[test]
+fn image_without_distro_marks_os_packages_unchecked() {
+    let mut sbom = php_sbom();
+    sbom.components[1]
+        .properties
+        .remove(infrazeug_sbom::model::PROP_DISTRO);
+    let qs: Vec<_> = audit::queries(&sbom)
+        .iter()
+        .map(|q| q.name.clone())
+        .collect();
+    assert!(!qs.contains(&"openssl".to_string()), "{qs:?}");
+    assert!(
+        qs.contains(&"lodash".to_string()),
+        "lockfile packages keep their mapping"
+    );
+    let r = audit::audit(&sbom, "s", "p", &Answers::new(), &Ignore::default());
+    assert!(r
+        .unchecked
+        .iter()
+        .any(|u| u.reason == "image distro unknown"));
+}
+
+#[test]
+fn ubuntu_severity_type_maps_to_a_label() {
+    let s = server();
+    let d = tempfile::tempdir().unwrap();
+    let q = Query {
+        ecosystem: "Debian:12".into(),
+        name: "ubuntu-thing".into(),
+        version: "1".into(),
+    };
+    let (a, _) = osv::resolve_blocking(
+        std::slice::from_ref(&q),
+        Some(&s.url),
+        &Cache::new(d.path()),
+        1,
+    )
+    .unwrap();
+    let info = audit::vuln_info(&a[&q].as_ref().unwrap()[0], &q);
+    assert_eq!(info.severity, Severity::Medium);
+    assert_eq!(info.score, None);
+}
+
+#[test]
+fn vuln_details_are_fetched_concurrently_but_bounded() {
+    let s = server();
+    let d = tempfile::tempdir().unwrap();
+    let qs: Vec<Query> = (0..40).map(|i| q(&format!("many{i}"))).collect();
+    let (a, _) = osv::resolve_blocking(&qs, Some(&s.url), &Cache::new(d.path()), 1).unwrap();
+    assert_eq!(a.len(), 40);
+    assert_eq!(s.mock.vuln_gets.lock().unwrap().len(), 40);
+    let max = s.mock.max_in_flight.load(Ordering::SeqCst);
+    assert!(max > 1, "requests overlap, max {max}");
+    assert!(max <= osv::VULN_CONCURRENCY, "bounded, max {max}");
+}
+
+#[test]
+fn vex_has_one_entry_per_id_with_per_affect_analysis_and_cvss_method() {
+    let ig = Ignore::parse(
+        "[[ignore]]\nid = \"DSA-1\"\nreason = \"patched\"\npurl = \"pkg:deb/debian/libssl3*\"\n",
+        "2026-10-27",
+    )
+    .unwrap();
+    let rep = report(&ig);
+    let v: Value = serde_json::from_str(&vex::render(&rep, "t")).unwrap();
+    let vulns = v["vulnerabilities"].as_array().unwrap();
+    let dsa: Vec<_> = vulns.iter().filter(|x| x["id"] == "DSA-1").collect();
+    assert_eq!(dsa.len(), 1, "one entry for a mixed id");
+    assert_eq!(dsa[0]["analysis"]["state"], "in_triage");
+    let state = |r: &str| {
+        dsa[0]["affects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["ref"].as_str().unwrap().contains(r))
+            .unwrap()["properties"][0]["value"]
+            .clone()
+    };
+    assert_eq!(state("libssl3"), "not_affected");
+    assert_eq!(state("openssl@"), "in_triage");
+    assert_eq!(dsa[0]["ratings"][0]["method"], "CVSSv31");
+
+    // A 3.0 vector is labelled CVSSv3.
+    let info = audit::vuln_info(&vuln_doc("V30-1"), &q("v30-thing"));
+    assert_eq!(info.method, Some("CVSSv3"));
+    let mut rep = report(&Ignore::default());
+    rep.findings[0].method = info.method;
+    rep.findings[0].score = Some(9.8);
+    let id = rep.findings[0].id.clone();
+    let v: Value = serde_json::from_str(&vex::render(&rep, "t")).unwrap();
+    let e = v["vulnerabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == id.as_str())
+        .unwrap();
+    assert_eq!(e["ratings"][0]["method"], "CVSSv3");
+}
+
+#[test]
+fn sarif_uri_is_an_encoded_file_url() {
+    let mut rep = report(&Ignore::default());
+    rep.path = "/tmp/my store/web 1/a#b.cdx.json".into();
+    let s = sarif::render(&[rep], Severity::Low);
+    let uri =
+        &s["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"];
+    assert_eq!(uri, "file:///tmp/my%20store/web%201/a%23b.cdx.json");
+    assert!(sarif::file_uri("rel/x.json").starts_with("file:///"));
+}
+
+#[test]
+fn sarif_message_names_the_image() {
+    let (r, _) = audit_php(&server(), &Ignore::default());
+    let s = sarif::render(&[r], Severity::Low);
+    let msgs: Vec<&str> = s["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["message"]["text"].as_str().unwrap())
+        .collect();
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("via shop/php:8.2-fpm (helm web/shop)")),
+        "{msgs:?}"
+    );
 }

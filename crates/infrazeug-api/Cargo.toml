@@ -8,8 +8,13 @@ license.workspace = true
 [[bin]]
 name = "sbom-probe"
 path = "tests/bin/sbom_probe.rs"
+required-features = ["sbom-probe"]
 test = false
 doc = false
+
+[features]
+# Builds the test-only `sbom-probe` binary used by the process tests.
+sbom-probe = []
 
 [dependencies]
 anyhow.workspace = true

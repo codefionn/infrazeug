@@ -60,7 +60,7 @@
         {
           "name": "nginx",
           "purl": "pkg:oci/nginx@sha256%3Aabc",
-          "reason": "container image: layers are not scanned",
+          "reason": "container image: contents not scanned",
           "type": "image",
           "version": "1.25"
         }
