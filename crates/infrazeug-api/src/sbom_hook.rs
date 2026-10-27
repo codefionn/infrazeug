@@ -626,7 +626,9 @@ mod tests {
             Some(KubeCtx::Helm(t("helm --kube-insecure-skip-tls-verify")))
         );
         assert_eq!(
-            ctx_from_tokens(&t("kubectl --match-server-version --warnings-as-errors apply -f x")),
+            ctx_from_tokens(&t(
+                "kubectl --match-server-version --warnings-as-errors apply -f x"
+            )),
             Some(KubeCtx::Kubectl(t(
                 "kubectl --match-server-version --warnings-as-errors"
             )))
