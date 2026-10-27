@@ -514,7 +514,14 @@ fn split_wrappers(tokens: &[String]) -> (Vec<String>, usize) {
                 }
                 i += 1;
                 // Wrapper flags such as `sudo -E`, `sudo -u deploy`, `env -i`.
-                while i < tokens.len() && tokens[i].starts_with('-') && tokens[i] != "--" {
+                while i < tokens.len() && tokens[i].starts_with('-') {
+                    if tokens[i] == "--" {
+                        if kept {
+                            keep.push("--".to_string());
+                        }
+                        i += 1;
+                        break;
+                    }
                     let takes = wrapper_flag_takes_value(t, &tokens[i]);
                     let width = if takes { 2 } else { 1 };
                     if kept {
@@ -805,6 +812,14 @@ mod tests {
         // A bare leading assignment is shell syntax; the argv needs `env`.
         assert_eq!(ctx_from_tokens(&t("A=1 helm list")), helm("env A=1 helm"));
         assert_eq!(ctx_from_tokens(&t("exec helm list")), helm("helm"));
+        assert_eq!(
+            ctx_from_tokens(&t("sudo -- helm list")),
+            helm("sudo -- helm")
+        );
+        assert_eq!(
+            ctx_from_tokens(&t("env -- kubectl apply")),
+            Some(KubeCtx::Kubectl(t("env -- kubectl")))
+        );
         assert_eq!(
             ctx_from_tokens(&t("sudo -u deploy helm upgrade x")),
             helm("sudo -u deploy helm")
