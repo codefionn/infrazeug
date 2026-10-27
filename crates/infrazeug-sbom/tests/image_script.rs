@@ -17,9 +17,9 @@ const STUB_CTR: &str = r#"#!/bin/sh
 echo "$*" >> "$STUB_LOG"
 # ctr -n k8s.io images <verb> ...
 case "$4" in
-  ls) echo "$STUB_IMAGE" ;;
+  ls) [ -z "$STUB_FAIL_LS" ] || { echo "permission denied" >&2; exit 1; }; echo "$STUB_IMAGE" ;;
   mount) [ -z "$STUB_FAIL_MOUNT" ] || exit 1; cp -a "$STUB_ROOTFS"/. "$6" ;;
-  unmount) find "$5" -mindepth 1 -delete ;;
+  unmount) [ "$5" = "--rm" ] || exit 1; find "$6" -mindepth 1 -delete ;;
 esac
 "#;
 
@@ -133,7 +133,8 @@ fn scans_a_mounted_tree_and_cleans_up() {
     assert!(!names.contains(&"real-name"), "{names:?}");
     let log = fs::read_to_string(&r.log).unwrap();
     assert!(log.contains("images mount"), "{log}");
-    assert!(log.contains("images unmount"), "{log}");
+    assert!(log.contains("images unmount --rm"), "{log}");
+    assert!(infrazeug_sbom::commands::IMAGE_SCAN_SCRIPT.contains("images unmount --rm"));
     assert!(scratch_is_empty(&r), "mount dir was not removed");
 }
 
@@ -198,4 +199,26 @@ fn section_markers_in_image_files_cannot_end_the_scan_early() {
     // The forged marker is plain file content: the apk section keeps going
     // past it and the real `done` still ends the output.
     assert_eq!(names, ["fake", "musl"]);
+}
+
+#[test]
+fn unreachable_containerd_is_exit_6_not_absent() {
+    let r = rig();
+    php_rootfs(&r.rootfs);
+    let argv = image_scan("abc123", &[REF.to_string()]);
+    let out = Command::new(&argv[0])
+        .args(&argv[1..])
+        .env("PATH", format!("{}:/usr/bin:/bin", r.bin.display()))
+        .env("TMPDIR", &r.scratch)
+        .env("STUB_LOG", &r.log)
+        .env("STUB_IMAGE", REF)
+        .env("STUB_FAIL_LS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(infrazeug_sbom::commands::SCAN_CONTAINERD_UNREACHABLE)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("permission denied"));
+    assert!(!fs::read_to_string(&r.log).unwrap().contains("mount"));
 }

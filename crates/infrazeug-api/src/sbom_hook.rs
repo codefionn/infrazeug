@@ -556,6 +556,9 @@ enum ScanOutcome {
     NoContainerd,
     /// The node does not hold this image (it runs on another node).
     Absent,
+    /// containerd cannot be reached; further images on this machine would
+    /// fail the same way.
+    Unreachable(String),
     Failed(String),
 }
 
@@ -586,6 +589,9 @@ async fn scan_one(
         },
         commands::SCAN_NO_CONTAINERD => ScanOutcome::NoContainerd,
         commands::SCAN_IMAGE_ABSENT => ScanOutcome::Absent,
+        commands::SCAN_CONTAINERD_UNREACHABLE => ScanOutcome::Unreachable(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ),
         code => ScanOutcome::Failed(format!(
             "exit {code}: {}",
             String::from_utf8_lossy(&out.stderr).trim()
@@ -646,6 +652,11 @@ async fn scan_images(
             }
             ScanOutcome::Absent => {
                 run.started.fetch_sub(1, Ordering::SeqCst);
+            }
+            ScanOutcome::Unreachable(e) => {
+                run.started.fetch_sub(1, Ordering::SeqCst);
+                soft.push(format!("image scan skipped, containerd unreachable: {e}"));
+                return;
             }
             ScanOutcome::Failed(e) => soft.push(format!("image {label} scan failed: {e}")),
         }

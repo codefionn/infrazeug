@@ -70,6 +70,9 @@ pub const SCAN_NO_CONTAINERD: i32 = 127;
 /// Exit status of [`image_scan`] when none of the refs is in containerd's
 /// `k8s.io` namespace on this node.
 pub const SCAN_IMAGE_ABSENT: i32 = 3;
+/// Exit status of [`image_scan`] when `ctr images ls` fails (containerd
+/// unreachable, permission denied). Reported once per machine.
+pub const SCAN_CONTAINERD_UNREACHABLE: i32 = 6;
 
 /// Largest file the image scan reads, in bytes.
 pub const SCAN_MAX_FILE: u64 = 20 * 1024 * 1024;
@@ -94,15 +97,16 @@ else
   exit 127
 fi
 ref=
+list=$($ctr -n k8s.io images ls -q 2>&1) || { printf '%s\n' "$list" >&2; exit 6; }
 for r in "$@"; do
-  if $ctr -n k8s.io images ls -q 2>/dev/null | grep -Fxq -- "$r"; then ref=$r; break; fi
+  if printf '%s\n' "$list" | grep -Fxq -- "$r"; then ref=$r; break; fi
 done
 [ -n "$ref" ] || exit 3
 mounted=
 dir=
 cleanup() {
   if [ -n "$mounted" ]; then
-    $ctr -n k8s.io images unmount "$dir" >/dev/null 2>&1 || umount "$dir" >/dev/null 2>&1
+    $ctr -n k8s.io images unmount --rm "$dir" >/dev/null 2>&1 || umount "$dir" >/dev/null 2>&1
   fi
   if [ -n "$dir" ]; then rmdir "$dir" 2>/dev/null; fi
 }

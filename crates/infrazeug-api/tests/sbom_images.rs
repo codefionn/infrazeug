@@ -516,3 +516,20 @@ async fn failure_to_parse_scan_output_is_a_warning() {
     );
     assert!(images(&d.sbom())[0].children.is_empty());
 }
+
+#[tokio::test]
+async fn unreachable_containerd_warns_once_and_stops_scanning() {
+    let d = Dirs::new();
+    let (infra, report) = inputs(kubectl_node());
+    let mut exec = Node::new(pods(&[
+        ("ghcr.io/o/a:1", Some(1), "web", "{}"),
+        ("ghcr.io/o/b:1", Some(2), "web", "{}"),
+        ("ghcr.io/o/c:1", Some(3), "web", "{}"),
+    ]));
+    exec.replies.push(("o/", Reply::Exit(6)));
+    let (_, warnings) = run_hook_warnings(&infra, &report, &exec, &d.cfg(), true).await;
+    let w: Vec<&str> = warnings.iter().map(|(_, w)| w.as_str()).collect();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("containerd unreachable"), "{w:?}");
+    assert_eq!(exec.scan_count(), 1);
+}
