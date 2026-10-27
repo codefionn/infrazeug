@@ -13,20 +13,53 @@
 //! - [`osrelease`], [`packages`], [`cluster`]: parsers for command output
 //! - [`purl`]: package URL construction
 //! - [`cyclonedx`]: writer (deterministic mode) and reader
+//! - [`spdx`]: SPDX 2.3 JSON writer
+//! - [`glob`], [`query`], [`diff`]: read-side tools for the CLI
 //! - [`store`]: home store, retention, repo copy
 
 pub mod cluster;
 pub mod commands;
 pub mod cyclonedx;
+pub mod diff;
+pub mod glob;
 pub mod model;
 pub mod osrelease;
 pub mod packages;
 pub mod purl;
+pub mod query;
+pub mod spdx;
 pub mod store;
 pub mod time;
 
 pub use model::{Component, ComponentKind, Distro, PackageManager, Sbom};
 pub use store::{Snapshot, Store};
+
+/// Document format of the deterministic repo copy. CycloneDX stays the
+/// canonical stored format; this only picks what is written next to the playbook.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SbomFormat {
+    #[default]
+    CycloneDx,
+    Spdx,
+}
+
+impl SbomFormat {
+    /// File name suffix of a repo copy.
+    pub fn repo_suffix(self) -> &'static str {
+        match self {
+            Self::CycloneDx => ".cdx.json",
+            Self::Spdx => ".spdx.json",
+        }
+    }
+
+    /// Render `sbom` in this format.
+    pub fn render(self, sbom: &Sbom, deterministic: bool) -> String {
+        match self {
+            Self::CycloneDx => cyclonedx::render(sbom, deterministic),
+            Self::Spdx => spdx::render(sbom, deterministic),
+        }
+    }
+}
 
 /// Errors from parsing, rendering and storing SBOMs.
 #[derive(Debug, thiserror::Error)]

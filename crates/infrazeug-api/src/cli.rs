@@ -9,6 +9,7 @@ use crate::pull_cli::{
     attach_pull_subcommands, dispatch_pull, parse_pull_subcommand, BootstrapExec, PullCommandSet,
 };
 use crate::report_emit::{debug_requested, print_run_report, report_has_failures};
+use crate::sbom_cli::{self, SbomCommands};
 use crate::sbom_hook::SbomConfig;
 use crate::transport_env::{parse_transport_name, transport_name};
 use crate::{
@@ -22,7 +23,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 /// Playbook subcommand names (stable catalog for docs and tooling).
-pub const PLAYBOOK_SUBCOMMANDS: &[&str] = &["plan", "apply", "test", "lint", "graph"];
+pub const PLAYBOOK_SUBCOMMANDS: &[&str] = &["plan", "apply", "test", "lint", "graph", "sbom"];
 
 const TAG_HELP: &str =
     "Run only nodes with this tag (key=value, key, or value) and their prerequisites (repeatable)";
@@ -137,6 +138,13 @@ impl RunConfig {
         self
     }
 
+    /// Format of the repo copy only (`<machine>.spdx.json` for SPDX); the
+    /// home store stays CycloneDX.
+    pub fn sbom_format(mut self, format: infrazeug_sbom::SbomFormat) -> Self {
+        self.sbom = self.sbom.sbom_format(format);
+        self
+    }
+
     /// Collect the Local machine named `machine` too (skipped by default).
     pub fn sbom_include_local(mut self, machine: impl Into<String>) -> Self {
         self.sbom = self.sbom.include_local(machine);
@@ -219,6 +227,8 @@ pub enum PlaybookCommand {
     Test(TestParsed),
     Lint,
     Graph,
+    /// Read-only `sbom` queries; never builds infra.
+    Sbom,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -354,6 +364,18 @@ pub enum PlaybookCommands {
         #[arg(short, long, help = "Write to this file instead of stdout")]
         output: Option<PathBuf>,
     },
+    /// Query the local SBOM store (no infra build, no host connections).
+    Sbom {
+        #[arg(
+            long,
+            global = true,
+            value_name = "DIR",
+            help = "SBOM store root (one directory per machine); default: the home store of this binary"
+        )]
+        store: Option<PathBuf>,
+        #[command(subcommand)]
+        command: SbomCommands,
+    },
 }
 
 impl PlaybookCommands {
@@ -404,6 +426,7 @@ impl PlaybookCommands {
             }),
             PlaybookCommands::Lint => PlaybookCommand::Lint,
             PlaybookCommands::Graph { .. } => PlaybookCommand::Graph,
+            PlaybookCommands::Sbom { .. } => PlaybookCommand::Sbom,
         };
         RunContext {
             command,
@@ -548,6 +571,15 @@ pub async fn run(
         }
     }
     let playbook_cmd = parse_playbook_subcommand(&name, &matches, config.commands)?;
+    if let PlaybookCommands::Sbom { store, command } = &playbook_cmd {
+        // Before `build_infra`: sbom reads the local store only.
+        let store = sbom_cli::resolve_store(
+            store.as_ref(),
+            config.sbom.store_root.as_ref(),
+            config.sbom.store_name.as_deref().unwrap_or(config.name),
+        )?;
+        return sbom_cli::run_sbom(&store, command);
+    }
     let playbook_sel = matches.get_one::<String>(PLAYBOOK_FLAG).cloned();
     let ctx = playbook_cmd.to_context().with_playbook(playbook_sel);
     let mut bundle = build_infra(RunBuildContext::Playbook(&ctx))?;
@@ -706,6 +738,14 @@ pub async fn dispatch(bundle: &PlaybookBundle, cmd: &PlaybookCommands) -> anyhow
                 }
             }
         }
+        PlaybookCommands::Sbom { store, command } => {
+            let store = sbom_cli::resolve_store(
+                store.as_ref(),
+                bundle.sbom.store_root.as_ref(),
+                bundle.sbom.store_name.as_deref().unwrap_or("infrazeug"),
+            )?;
+            sbom_cli::run_sbom(&store, command)?;
+        }
         PlaybookCommands::Graph {
             machines,
             start,
@@ -758,6 +798,7 @@ fn attach_playbook_subcommands(
             "test" => enabled.contains(RunCommands::TEST),
             "lint" => enabled.contains(RunCommands::LINT),
             "graph" => enabled.contains(RunCommands::GRAPH),
+            "sbom" => true,
             _ => false,
         };
         if on {
@@ -778,6 +819,7 @@ fn parse_playbook_subcommand(
         "test" => enabled.contains(RunCommands::TEST),
         "lint" => enabled.contains(RunCommands::LINT),
         "graph" => enabled.contains(RunCommands::GRAPH),
+        "sbom" => true,
         _ => false,
     };
     if !allowed {

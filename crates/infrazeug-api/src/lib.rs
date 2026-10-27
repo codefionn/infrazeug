@@ -53,6 +53,7 @@ pub mod transport_env;
 pub mod dynamic;
 mod emulation;
 mod native_builder;
+pub mod sbom_cli;
 pub mod sbom_hook;
 mod ssh_auth;
 
@@ -86,8 +87,10 @@ pub use infrazeug_native::{
     builtin_registry, encode_input, EchoInput, EchoMethod, NativeResult, NativeStatus, NodeMethod,
     PingInput, PingMethod, NATIVE_ECHO, NATIVE_PING,
 };
+pub use infrazeug_sbom::SbomFormat;
 pub use infrazeug_shell::{self, argv, EnvVarSource, FileSource, ShellOp, SyncDirOptions};
 pub use infrazeug_templates::{self, escape, template};
+pub use sbom_cli::{SbomCliError, SbomCommands};
 pub use sbom_hook::SbomConfig;
 
 use infrazeug_core::exec::OpExecutor;
@@ -494,9 +497,13 @@ async fn run_apply_prepared(
         // Only a real apply with no failed node; containers must still be up.
         if let (RunMode::Apply, Some(cfg)) = (mode, &sbom) {
             if !report_has_failures(report) {
-                let (_, warns) =
-                    sbom_hook::run_hook_warnings(&prepared.infra, report, sbom_executor.as_ref(), cfg)
-                        .await;
+                let (_, warns) = sbom_hook::run_hook_warnings(
+                    &prepared.infra,
+                    report,
+                    sbom_executor.as_ref(),
+                    cfg,
+                )
+                .await;
                 // A terminal UI owns the screen: hand the warnings to the TUI
                 // log (if it still listens) and to the caller, which prints
                 // them once the UI has torn down.
@@ -703,8 +710,7 @@ pub async fn apply_bundle(
         guard.teardown().ok();
         Ok(report)
     } else {
-        let interact: Arc<dyn Interactor> = if std::io::IsTerminal::is_terminal(&std::io::stdin())
-        {
+        let interact: Arc<dyn Interactor> = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             Arc::new(LineInteractor)
         } else {
             Arc::new(AutoDenyInteractor)

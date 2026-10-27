@@ -8,7 +8,7 @@ use std::time::SystemTime;
 use sha2::{Digest, Sha256};
 
 use crate::time::{file_stamp, is_file_stamp, unix_secs};
-use crate::{Error, Result};
+use crate::{Error, Result, SbomFormat};
 
 const SUFFIX: &str = ".cdx.json";
 const LATEST: &str = "latest.cdx.json";
@@ -228,8 +228,19 @@ fn write_atomic(path: &Path, body: &str) -> Result<()> {
 /// Skips the write when the bytes are unchanged, so mtimes stay quiet. The
 /// caller passes a deterministic rendering; this never runs git.
 pub fn write_repo_copy(dir: &Path, machine: &str, body: &str) -> Result<PathBuf> {
+    write_repo_copy_as(dir, machine, SbomFormat::CycloneDx, body)
+}
+
+/// Like [`write_repo_copy`], with the file name suffix chosen by `format`
+/// (`<machine>.cdx.json` or `<machine>.spdx.json`).
+pub fn write_repo_copy_as(
+    dir: &Path,
+    machine: &str,
+    format: SbomFormat,
+    body: &str,
+) -> Result<PathBuf> {
     io(dir, std::fs::create_dir_all(dir))?;
-    let path = dir.join(format!("{}{SUFFIX}", sanitize(machine)));
+    let path = dir.join(format!("{}{}", sanitize(machine), format.repo_suffix()));
     if std::fs::read_to_string(&path).is_ok_and(|cur| cur == body) {
         return Ok(path);
     }
@@ -239,6 +250,14 @@ pub fn write_repo_copy(dir: &Path, machine: &str, body: &str) -> Result<PathBuf>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spdx_repo_copy_has_own_suffix() {
+        let d = tempfile::tempdir().unwrap();
+        let p = super::write_repo_copy_as(d.path(), "m1", crate::SbomFormat::Spdx, "{}\n").unwrap();
+        assert_eq!(p.file_name().unwrap(), "m1.spdx.json");
+        assert!(!d.path().join("m1.cdx.json").exists());
+    }
+
     use super::*;
     use std::time::Duration;
 

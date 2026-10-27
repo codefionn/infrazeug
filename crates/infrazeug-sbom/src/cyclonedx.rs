@@ -147,8 +147,8 @@ fn os_comp(d: &Distro) -> Comp {
     }
 }
 
-/// Render CycloneDX 1.6 JSON (pretty, trailing newline).
-pub fn render(sbom: &Sbom, deterministic: bool) -> String {
+/// Components in the canonical output order shared by all renderers.
+pub(crate) fn sorted_components(sbom: &Sbom) -> Vec<&Component> {
     let mut sorted: Vec<&Component> = sbom.components.iter().collect();
     sorted.sort_by(|a, b| {
         (
@@ -168,6 +168,12 @@ pub fn render(sbom: &Sbom, deterministic: bool) -> String {
                 &b.properties,
             ))
     });
+    sorted
+}
+
+/// Render CycloneDX 1.6 JSON (pretty, trailing newline).
+pub fn render(sbom: &Sbom, deterministic: bool) -> String {
+    let sorted = sorted_components(sbom);
     let mut used: HashMap<String, u32> = HashMap::new();
     let mut components: Vec<Comp> = sbom.distro.iter().map(os_comp).collect();
     for c in sorted {

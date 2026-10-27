@@ -20,7 +20,8 @@ use infrazeug_core::machine::{Machine, MachineKind};
 use infrazeug_core::node::{NodeBody, NodeStatus};
 use infrazeug_core::RunReport;
 use infrazeug_sbom::{
-    cluster, commands, cyclonedx, osrelease, packages, store, time, Component, Distro, Sbom, Store,
+    cluster, commands, cyclonedx, osrelease, packages, store, time, Component, Distro, Sbom,
+    SbomFormat, Store,
 };
 use infrazeug_shell::ShellOp;
 use std::collections::BTreeSet;
@@ -38,7 +39,7 @@ const MACHINE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Precedence, highest first: CLI flags (`--no-sbom`, `--sbom-repo`,
 /// `INFRAZEUG_SBOM`; see [`SbomConfig::resolve`]), then values set on the
 /// playbook bundle, then values set on `RunConfig` (see [`SbomConfig::merge`]).
-/// Scalars (`repo_dir`, `keep`, `store_root`, `store_name`) take the first
+/// Scalars (`repo_dir`, `repo_format`, `keep`, `store_root`, `store_name`) take the first
 /// value that is set. `exclude` and `include_local` are unioned. `enabled` is
 /// switched off if either side disables it, so no layer can silently re-enable
 /// what another turned off.
@@ -52,6 +53,9 @@ pub struct SbomConfig {
     pub exclude: Vec<String>,
     /// Deterministic `<dir>/<machine>.cdx.json` copy for committing; never git-committed.
     pub repo_dir: Option<PathBuf>,
+    /// Format of the repo copy (`<machine>.cdx.json` or `<machine>.spdx.json`);
+    /// `None` means CycloneDX. The home store is always CycloneDX.
+    pub repo_format: Option<SbomFormat>,
     /// Snapshots kept per machine in the home store; `None` means the default.
     pub keep: Option<usize>,
     /// Home store namespace (the `RunConfig` name); `None` uses `infrazeug`.
@@ -67,6 +71,7 @@ impl Default for SbomConfig {
             include_local: Vec::new(),
             exclude: Vec::new(),
             repo_dir: None,
+            repo_format: None,
             keep: None,
             store_name: None,
             store_root: None,
@@ -77,6 +82,12 @@ impl Default for SbomConfig {
 impl SbomConfig {
     pub fn repo_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.repo_dir = Some(dir.into());
+        self
+    }
+
+    /// Format of the repo copy only; stored snapshots stay CycloneDX.
+    pub fn sbom_format(mut self, format: SbomFormat) -> Self {
+        self.repo_format = Some(format);
         self
     }
 
@@ -120,6 +131,7 @@ impl SbomConfig {
             }
         }
         self.repo_dir = self.repo_dir.or_else(|| lower.repo_dir.clone());
+        self.repo_format = self.repo_format.or(lower.repo_format);
         self.keep = self.keep.or(lower.keep);
         self.store_name = self.store_name.or_else(|| lower.store_name.clone());
         self.store_root = self.store_root.or_else(|| lower.store_root.clone());
@@ -254,7 +266,8 @@ pub async fn run_hook_warnings(
 fn persist(store: &Store, cfg: &SbomConfig, sbom: &Sbom) -> infrazeug_sbom::Result<()> {
     store.save(&sbom.machine, &cyclonedx::render(sbom, false))?;
     if let Some(dir) = &cfg.repo_dir {
-        store::write_repo_copy(dir, &sbom.machine, &cyclonedx::render(sbom, true))?;
+        let format = cfg.repo_format.unwrap_or_default();
+        store::write_repo_copy_as(dir, &sbom.machine, format, &format.render(sbom, true))?;
     }
     Ok(())
 }
@@ -554,6 +567,44 @@ mod tests {
 
     fn t(s: &str) -> Vec<String> {
         shell_segments(s).into_iter().next().unwrap_or_default()
+    }
+
+    #[test]
+    fn format_merge_and_spdx_repo_copy() {
+        let merged =
+            SbomConfig::default().merge(&SbomConfig::default().sbom_format(SbomFormat::Spdx));
+        assert_eq!(merged.repo_format, Some(SbomFormat::Spdx));
+        let bundle_wins = SbomConfig::default()
+            .sbom_format(SbomFormat::CycloneDx)
+            .merge(&SbomConfig::default().sbom_format(SbomFormat::Spdx));
+        assert_eq!(bundle_wins.repo_format, Some(SbomFormat::CycloneDx));
+
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let cfg = SbomConfig::default()
+            .store_root(home.path())
+            .repo_dir(repo.path())
+            .sbom_format(SbomFormat::Spdx);
+        let sbom = Sbom {
+            machine: "m1".into(),
+            generated_at: Some("2026-10-27T10:15:00Z".into()),
+            distro: None,
+            components: Vec::new(),
+        };
+        let store = cfg.store().unwrap();
+        persist(&store, &cfg, &sbom).unwrap();
+        let copy = repo.path().join("m1.spdx.json");
+        let first = std::fs::read_to_string(&copy).unwrap();
+        assert!(first.contains("SPDX-2.3") && !first.contains("2026-10-27"));
+        assert!(!repo.path().join("m1.cdx.json").exists());
+        persist(&store, &cfg, &sbom).unwrap();
+        assert_eq!(first, std::fs::read_to_string(&copy).unwrap());
+        // the home store stays CycloneDX
+        assert!(store
+            .load_latest("m1")
+            .unwrap()
+            .unwrap()
+            .contains("CycloneDX"));
     }
 
     #[test]

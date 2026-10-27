@@ -1,7 +1,8 @@
 //! Golden CycloneDX output and determinism. Regenerate the golden file with
-//! `UPDATE_GOLDEN=1 cargo test -p infrazeug-sbom --test golden`.
+//! `UPDATE_GOLDEN=1 cargo test -p infrazeug-sbom --test golden`
+//! (covers both `golden.cdx.json` and `golden.spdx.json`).
 
-use infrazeug_sbom::{cluster, cyclonedx, osrelease, packages, Sbom};
+use infrazeug_sbom::{cluster, cyclonedx, osrelease, packages, spdx, Sbom, SbomFormat};
 
 const GOLDEN: &str = "tests/fixtures/golden.cdx.json";
 
@@ -82,4 +83,84 @@ fn duplicate_components_get_unique_refs() {
     s.components.push(first);
     let out = cyclonedx::render(&s, true);
     assert!(out.contains("#2\""));
+}
+
+const GOLDEN_SPDX: &str = "tests/fixtures/golden.spdx.json";
+
+#[test]
+fn spdx_matches_golden() {
+    let out = spdx::render(&sample(false), true);
+    let path = format!("{}/{GOLDEN_SPDX}", env!("CARGO_MANIFEST_DIR"));
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, &out).unwrap();
+    }
+    assert_eq!(out, std::fs::read_to_string(&path).unwrap());
+}
+
+#[test]
+fn spdx_deterministic_with_reordered_input() {
+    let a = spdx::render(&sample(false), true);
+    let b = spdx::render(&sample(true), true);
+    assert_eq!(a, b);
+    assert!(!a.contains("2026-10-27"));
+    assert!(spdx::render(&sample(false), false).contains("2026-10-27T10:15:00Z"));
+}
+
+#[test]
+fn spdx_has_required_fields() {
+    let v: serde_json::Value = serde_json::from_str(&spdx::render(&sample(false), true)).unwrap();
+    assert_eq!(v["spdxVersion"], "SPDX-2.3");
+    assert_eq!(v["dataLicense"], "CC0-1.0");
+    assert_eq!(v["SPDXID"], "SPDXRef-DOCUMENT");
+    assert!(v["documentNamespace"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://"));
+    assert!(v["creationInfo"]["created"].is_string());
+    assert!(!v["creationInfo"]["creators"].as_array().unwrap().is_empty());
+    let pkgs = v["packages"].as_array().unwrap();
+    assert!(!pkgs.is_empty());
+    let mut ids = std::collections::BTreeSet::new();
+    for p in pkgs {
+        let id = p["SPDXID"].as_str().unwrap();
+        assert!(id.starts_with("SPDXRef-"));
+        assert!(id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'));
+        assert!(ids.insert(id.to_string()), "duplicate {id}");
+        assert!(p["name"].is_string());
+        assert_eq!(p["downloadLocation"], "NOASSERTION");
+        assert_eq!(p["externalRefs"][0]["referenceCategory"], "PACKAGE-MANAGER");
+        assert_eq!(p["externalRefs"][0]["referenceType"], "purl");
+    }
+    let rels = v["relationships"].as_array().unwrap();
+    assert_eq!(rels.len(), pkgs.len());
+    assert!(rels.iter().all(|r| r["relationshipType"] == "DESCRIBES"
+        && r["spdxElementId"] == "SPDXRef-DOCUMENT"
+        && ids.contains(r["relatedSpdxElement"].as_str().unwrap())));
+}
+
+#[test]
+fn spdx_namespace_follows_content() {
+    let ns = |s: &Sbom| {
+        let v: serde_json::Value = serde_json::from_str(&spdx::render(s, true)).unwrap();
+        v["documentNamespace"].as_str().unwrap().to_string()
+    };
+    let mut s = sample(false);
+    let a = ns(&s);
+    assert_eq!(a, ns(&sample(true)));
+    s.components.pop();
+    assert_ne!(a, ns(&s));
+}
+
+#[test]
+fn format_picks_suffix_and_renderer() {
+    assert_eq!(SbomFormat::Spdx.repo_suffix(), ".spdx.json");
+    assert_eq!(SbomFormat::default(), SbomFormat::CycloneDx);
+    let s = sample(false);
+    assert_eq!(SbomFormat::Spdx.render(&s, true), spdx::render(&s, true));
+    assert_eq!(
+        SbomFormat::CycloneDx.render(&s, true),
+        cyclonedx::render(&s, true)
+    );
 }
