@@ -90,8 +90,8 @@ pub fn parse_dpkg(out: &str, distro: Option<&Distro>) -> Vec<Component> {
 /// distroless image): blank-line separated paragraphs of `Field: value`
 /// lines, continuation lines starting with a space.
 ///
-/// A paragraph with a `Status` field other than `install ok installed` is
-/// dropped; one without the field is kept, since distroless `status.d` files
+/// A paragraph whose `Status` field does not end in `installed` (so `hold ok
+/// installed` and `deinstall ok installed` are kept) is dropped; one without the field is kept, since distroless `status.d` files
 /// are not always complete. `Source: name (version)` becomes the
 /// `infrazeug:source-*` properties; without it the source is the package
 /// itself at the binary version minus a `+bN` binNMU suffix.
@@ -109,7 +109,9 @@ pub fn parse_dpkg_status(text: &str, distro: Option<&Distro>) -> Vec<Component> 
         let (Some(name), Some(ver)) = (p.package, p.version) else {
             return;
         };
-        if p.status.is_some_and(|s| s != "install ok installed") {
+        if p.status
+            .is_some_and(|s| s.split_whitespace().nth(2) != Some("installed"))
+        {
             return;
         }
         let (epoch, plain) = match ver.split_once(':') {
@@ -372,6 +374,17 @@ mod tests {
         assert_eq!(c[3].version.as_deref(), Some("2:2.36-9+deb12u4+b1"));
         assert_eq!(c[3].properties[SOURCE_NAME], "glibc");
         assert!(c[3].purl.starts_with("pkg:deb/debian/libc6@2%3A2.36"));
+    }
+
+    #[test]
+    fn dpkg_status_keeps_held_and_deinstall_but_installed() {
+        let text = "Package: a\nStatus: hold ok installed\nVersion: 1\n\n\
+                    Package: b\nStatus: deinstall ok installed\nVersion: 2\n\n\
+                    Package: c\nStatus: install ok config-files\nVersion: 3\n\n\
+                    Package: d\nStatus: install ok half-installed\nVersion: 4\n\n";
+        let c = parse_dpkg_status(text, None);
+        let names: Vec<_> = c.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
     }
 
     #[test]

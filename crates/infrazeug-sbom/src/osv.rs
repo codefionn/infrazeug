@@ -328,5 +328,4 @@ mod tests {
             assert_eq!(ecosystem(&d(id, v)).as_deref(), want, "{id} {v:?}");
         }
     }
-
 }
