@@ -42,12 +42,14 @@ pub fn http_token(token_file: Option<&str>) -> anyhow::Result<Option<String>> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     machines: Vec<Machine>,
     graph: GraphView,
     tools: Vec<ToolDef>,
     executor: Arc<dyn InfraExecutor>,
     server_name: String,
+    sbom: Option<infrazeug_sbom::Store>,
     bind: &str,
     token: Option<String>,
 ) -> anyhow::Result<()> {
@@ -57,6 +59,7 @@ pub async fn serve(
         tools,
         executor,
         server_name,
+        sbom,
     });
     serve_handler(
         move || {
@@ -66,6 +69,7 @@ pub async fn serve(
                 state.tools.clone(),
                 Arc::clone(&state.executor),
                 state.server_name.clone(),
+                state.sbom.clone(),
             ))
         },
         bind,
@@ -176,6 +180,7 @@ struct ServerState {
     tools: Vec<ToolDef>,
     executor: Arc<dyn InfraExecutor>,
     server_name: String,
+    sbom: Option<infrazeug_sbom::Store>,
 }
 
 fn parse_bind(bind: &str) -> anyhow::Result<SocketAddr> {

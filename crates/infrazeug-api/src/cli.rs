@@ -556,7 +556,17 @@ pub async fn run(
                     .get_one::<String>("http-token-file")
                     .map(|s| s.as_str()),
             )?;
-            return dispatch_mcp_serve(factory()?, mode).await;
+            let mut builder = factory()?;
+            // Read-only SBOM tools use the same store as `sbom` commands. A
+            // missing home directory only disables them.
+            if let Ok(store) = sbom_cli::resolve_store(
+                None,
+                config.sbom.store_root.as_ref(),
+                config.sbom.store_name.as_deref().unwrap_or(config.name),
+            ) {
+                builder = builder.with_sbom_store(store);
+            }
+            return dispatch_mcp_serve(builder, mode).await;
         }
     }
     if config.pull.any() {

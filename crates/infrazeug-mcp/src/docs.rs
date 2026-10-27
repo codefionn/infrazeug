@@ -5,6 +5,7 @@ use rmcp::model::{AnnotateAble, RawResource, Resource, ResourceContents};
 use crate::api_docs;
 use crate::builder::ToolDef;
 use crate::builtins::{GRAPH, LIST_MACHINES, PING, SEARCH_API_DOCS};
+use crate::sbom::{SBOM_AUDIT, SBOM_QUERY, SBOM_URI_PREFIX};
 
 /// URI for the MCP server overview (tools, security, usage).
 pub const DOCS_URI: &str = "infrazeug://docs";
@@ -70,7 +71,7 @@ pub fn docs_markdown(server_name: &str, custom_tools: &[ToolDef]) -> String {
 
     out.push_str("## Builtin tools\n\n");
     out.push_str(&format!(
-        "| Tool | Description |\n|------|-------------|\n| `{LIST_MACHINES}` | List machines on this infra (metadata only) |\n| `{PING}` | Reachability check (`uname -n` capture) |\n| `{GRAPH}` | Planning DAG view (optional machine/start/tags filters) |\n| `{SEARCH_API_DOCS}` | Search embedded rustdoc for infrazeug-api and extension crates |\n\n"
+        "| Tool | Description |\n|------|-------------|\n| `{LIST_MACHINES}` | List machines on this infra (metadata only) |\n| `{PING}` | Reachability check (`uname -n` capture) |\n| `{GRAPH}` | Planning DAG view (optional machine/start/tags filters) |\n| `{SEARCH_API_DOCS}` | Search embedded rustdoc for infrazeug-api and extension crates |\n| `{SBOM_QUERY}` | Search the latest SBOM of each machine (read-only; needs a store) |\n| `{SBOM_AUDIT}` | Audit latest SBOMs against cached OSV data (read-only, always offline) |\n\n"
     ));
 
     out.push_str("## Custom tools\n\n");
@@ -106,7 +107,7 @@ pub fn docs_markdown(server_name: &str, custom_tools: &[ToolDef]) -> String {
 
     out.push_str("## Resources\n\n");
     out.push_str(&format!(
-        "| URI | Description |\n|-----|-------------|\n| `{DOCS_URI}` | This document |\n| `{DOCS_API_INDEX_URI}` | Rust API index (JSON summaries) |\n| `{DOCS_API_ITEM_PREFIX}<path>` | One API symbol (JSON) |\n\n"
+        "| URI | Description |\n|-----|-------------|\n| `{DOCS_URI}` | This document |\n| `{DOCS_API_INDEX_URI}` | Rust API index (JSON summaries) |\n| `{DOCS_API_ITEM_PREFIX}<path>` | One API symbol (JSON) |\n| `{SBOM_URI_PREFIX}<machine>/latest` | Latest CycloneDX SBOM of a machine (JSON) |\n\n"
     ));
 
     out.push_str("## Usage\n\n");

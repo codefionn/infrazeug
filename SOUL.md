@@ -1502,6 +1502,8 @@ infrazeug vault calibrate
 infrazeug vault recovery-code generate <data-key>
 infrazeug secrets get|put|list
 infrazeug mcp serve [--stdio | --http ADDR]           # auto-registered when mcp() is used
+infrazeug sbom list|show|query|diff [--store DIR]      # per-machine SBOM snapshots (docs/sbom.md)
+infrazeug sbom audit [--offline] [--min-severity LVL] [--format table|json|sarif]   # OSV.dev, exit 1 on findings
 infrazeug gc [--run UUID | --older-than 24h | --all] [--dry-run]   # reap stragglers from crashes
 ```
 
@@ -1564,6 +1566,9 @@ Anything not listed (SSH, agents, build, vault, MCP, emulation, pull) is deferre
 - **Agent-to-agent hash relay** for `WaitForHash` in pull-mode: deferred; v1 stays push-mode-only for cross-machine coordination.
 - **Shamir secret sharing:** deferred; revisit if a real "no single device can read alone" requirement appears.
 - **Git plan-store backend:** deferred to v1.1 (signed commits offer a nice audit trail but add a binary dep).
+- **SBOM in pull mode:** deferred. Snapshots are collected after push-mode applies only.
+- **Image layer scanning:** deferred. Images are recorded by reference and digest and audited as unchecked.
+- **Ubuntu and RHEL OSV coverage:** the ecosystem mapping is best effort. Ubuntu release labels and the bare `Red Hat` ecosystem may return nothing for packages that do have advisories.
 - **API stability:** at 1.0 we lock `Machine`, `Node`, `NodeMethod`, `ShellOp`, `Transport`, `Scheduler` trait, vault envelope format, sealed-plan envelope, `Plan` CBOR schema. Everything else `0.x` until M6.
 
 Decided (no longer open):

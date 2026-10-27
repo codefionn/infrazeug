@@ -32,6 +32,7 @@ pub struct McpBuilder {
     tools: Vec<ToolDef>,
     executor: Option<Arc<dyn InfraExecutor>>,
     server_name: String,
+    sbom: Option<infrazeug_sbom::Store>,
 }
 
 impl McpBuilder {
@@ -44,6 +45,7 @@ impl McpBuilder {
             tools: Vec::new(),
             executor: None,
             server_name: "infrazeug".to_string(),
+            sbom: None,
         }
     }
 
@@ -56,6 +58,14 @@ impl McpBuilder {
     /// Inject the executor that runs tool-built infras (supplied by the API layer).
     pub fn with_executor(mut self, executor: Arc<dyn InfraExecutor>) -> Self {
         self.executor = Some(executor);
+        self
+    }
+
+    /// Serve the SBOM store through `sbom_query`, `sbom_audit` and
+    /// `sbom://<machine>/latest`. Read-only. The API layer resolves the store
+    /// from the playbook name.
+    pub fn with_sbom_store(mut self, store: infrazeug_sbom::Store) -> Self {
+        self.sbom = Some(store);
         self
     }
 
@@ -114,6 +124,7 @@ impl McpBuilder {
             self.tools,
             executor,
             self.server_name,
+            self.sbom,
             bind.as_ref(),
             token,
         )
@@ -136,6 +147,7 @@ impl McpBuilder {
             self.tools,
             executor,
             self.server_name,
+            self.sbom,
         );
         use rmcp::ServiceExt;
         let running = server.serve(transport).await?;

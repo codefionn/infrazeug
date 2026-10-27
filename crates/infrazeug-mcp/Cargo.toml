@@ -24,6 +24,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 tokio-util = { version = "0.7", features = ["rt"] }
 infrazeug-core = { workspace = true }
 infrazeug-shell = { workspace = true }
+infrazeug-sbom = { workspace = true }
 
 [dev-dependencies]
 rmcp = { workspace = true, features = ["client"] }

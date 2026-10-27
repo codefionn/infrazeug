@@ -2,7 +2,9 @@
 //!
 //! The same binary that deploys infrastructure can expose live tools to an MCP
 //! client. Builtins include `list_machines`, `ping`, and `graph`, plus a
-//! read-only documentation resource at [`docs::DOCS_URI`]. Custom tools are
+//! read-only documentation resource at [`docs::DOCS_URI`]. With a store
+//! attached, `sbom_query`, `sbom_audit` (cache only) and `sbom://<machine>/latest`
+//! serve the SBOMs. Custom tools are
 //! authors register custom tools whose typed input builds an [`Infra`] that the
 //! server executes through the real transport/scheduler path:
 //!
@@ -27,6 +29,7 @@ mod builtins;
 mod ctx;
 mod docs;
 mod exec;
+mod sbom;
 pub mod http;
 mod server;
 mod watch;
@@ -36,5 +39,6 @@ pub use builder::McpBuilder;
 pub use building::BuildingExecutor;
 pub use ctx::McpCtx;
 pub use docs::{DOCS_API_INDEX_URI, DOCS_NAME, DOCS_URI};
+pub use sbom::{SBOM_AUDIT, SBOM_QUERY, SBOM_URI_PREFIX};
 pub use exec::{CaptureOut, InfraExecutor, ToolRun};
 pub use watch::WatchProxy;

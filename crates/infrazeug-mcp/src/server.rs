@@ -25,6 +25,10 @@ use crate::builtins::{
 use crate::ctx::McpCtx;
 use crate::docs::{self, DOCS_API_INDEX_URI, DOCS_URI};
 use crate::exec::{InfraExecutor, ToolRun};
+use crate::sbom::{
+    self, SbomAuditInput, SbomQueryInput, SbomToolError, SBOM_AUDIT, SBOM_QUERY, SBOM_URI_PREFIX,
+};
+use infrazeug_sbom::{cache::Cache, time, Store};
 use infrazeug_core::GraphView;
 
 pub(crate) struct InfraServer {
@@ -33,6 +37,7 @@ pub(crate) struct InfraServer {
     tools: Vec<ToolDef>,
     executor: Arc<dyn InfraExecutor>,
     server_name: String,
+    sbom: Option<Store>,
 }
 
 impl InfraServer {
@@ -42,6 +47,7 @@ impl InfraServer {
         tools: Vec<ToolDef>,
         executor: Arc<dyn InfraExecutor>,
         server_name: String,
+        sbom: Option<Store>,
     ) -> Self {
         Self {
             ctx: McpCtx::new(machines),
@@ -49,7 +55,14 @@ impl InfraServer {
             tools,
             executor,
             server_name,
+            sbom,
         }
+    }
+
+    fn sbom_store(&self) -> Result<&Store, McpError> {
+        self.sbom.as_ref().ok_or_else(|| {
+            McpError::invalid_params("no SBOM store configured for this server", None)
+        })
     }
 
     fn tool_list(&self) -> Vec<Tool> {
@@ -73,6 +86,16 @@ impl InfraServer {
                 SEARCH_API_DOCS,
                 "Search embedded rustdoc for infrazeug-api and extension crates (LLM-readable JSON)",
                 schema_object::<SearchDocsInput>(),
+            ),
+            Tool::new(
+                SBOM_QUERY,
+                "Search the latest SBOM of each machine (read-only): packages, helm charts, images",
+                schema_object::<SbomQueryInput>(),
+            ),
+            Tool::new(
+                SBOM_AUDIT,
+                "Audit latest SBOMs against cached OSV data (read-only, always offline, never uses the network)",
+                schema_object::<SbomAuditInput>(),
             ),
         ];
         for t in &self.tools {
@@ -112,7 +135,11 @@ impl ServerHandler for InfraServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, McpError> {
-        Ok(ListResourcesResult::with_all_items(docs::doc_resources()))
+        let mut res = docs::doc_resources();
+        if let Some(store) = &self.sbom {
+            res.extend(sbom::resources(store));
+        }
+        Ok(ListResourcesResult::with_all_items(res))
     }
 
     async fn read_resource(
@@ -129,6 +156,8 @@ impl ServerHandler for InfraServer {
             docs::api_item_contents(path).ok_or_else(|| {
                 McpError::invalid_params(format!("unknown API path `{path}`"), None)
             })?
+        } else if uri.starts_with(SBOM_URI_PREFIX) {
+            sbom::read_latest(self.sbom_store()?, uri).map_err(sbom_err)?
         } else {
             return Err(McpError::invalid_params(
                 format!(
@@ -159,6 +188,28 @@ impl ServerHandler for InfraServer {
                 let input: SearchDocsInput = parse_args(request.arguments)?;
                 let value =
                     api_docs::search_json(&input.query, input.limit, input.crate_name.as_deref());
+                Ok(structured(value))
+            }
+            SBOM_QUERY => {
+                let input: SbomQueryInput = parse_args(request.arguments)?;
+                let store = self.sbom_store()?.clone();
+                let value = tokio::task::spawn_blocking(move || sbom::query_json(&store, input))
+                    .await
+                    .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                    .map_err(sbom_err)?;
+                Ok(structured(value))
+            }
+            SBOM_AUDIT => {
+                let input: SbomAuditInput = parse_args(request.arguments)?;
+                let store = self.sbom_store()?.clone();
+                let value = tokio::task::spawn_blocking(move || {
+                    let cache = Cache::home().map_err(SbomToolError::from)?;
+                    let now = time::unix_secs(std::time::SystemTime::now());
+                    sbom::audit_json(&store, &cache, input, now)
+                })
+                .await
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                .map_err(sbom_err)?;
                 Ok(structured(value))
             }
             PING => {
@@ -194,6 +245,13 @@ impl ServerHandler for InfraServer {
                 Ok(structured(tool_run_json(&run)))
             }
         }
+    }
+}
+
+fn sbom_err(e: SbomToolError) -> McpError {
+    match e {
+        SbomToolError::Invalid(m) => McpError::invalid_params(m, None),
+        SbomToolError::Internal(m) => McpError::internal_error(m, None),
     }
 }
 

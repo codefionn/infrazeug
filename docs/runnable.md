@@ -60,6 +60,13 @@ The MCP server exposes documentation resources and a search tool backed by embed
 | `infrazeug://docs/api-index` | JSON | Browse all indexed public API items (summaries) |
 | `infrazeug://docs/api-item#<rust_path>` | JSON | Full rustdoc text for one symbol |
 | `search_api_docs` | JSON (tool) | Ranked search over the embedded index |
+| `sbom_query` | JSON (tool) | Search the latest SBOM of each machine (read-only) |
+| `sbom_audit` | JSON (tool) | Audit latest SBOMs against cached OSV data (read-only, always offline) |
+| `sbom://<machine>/latest` | JSON | Latest CycloneDX SBOM of a machine |
+
+### SBOM commands
+
+`infrazeug sbom list|show|query|diff|audit` reads the SBOMs recorded after each apply and audits them against OSV.dev. See [sbom.md](sbom.md) for storage, the ignore file, offline mode and exit codes.
 
 Regenerate the index after API doc changes:
 

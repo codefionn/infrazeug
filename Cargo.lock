@@ -2907,6 +2907,7 @@ dependencies = [
  "async-trait",
  "axum",
  "infrazeug-core",
+ "infrazeug-sbom",
  "infrazeug-shell",
  "reqwest 0.13.4",
  "rmcp",

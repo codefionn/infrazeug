@@ -139,6 +139,7 @@ pub fn warmup_server() -> InfraServer {
         vec![],
         Arc::new(BuildingExecutor),
         "infrazeug (starting)".into(),
+        None,
     )
 }
 

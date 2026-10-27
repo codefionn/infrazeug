@@ -9,6 +9,7 @@ Rust Infrastructure-as-Code library/framework (code-first, not YAML). **Design a
 | Full design | [SOUL.md](SOUL.md) |
 | Playbook authoring patterns | [docs/playbook-patterns.md](docs/playbook-patterns.md) |
 | Vault on-disk format | [docs/vault-format.md](docs/vault-format.md) |
+| SBOM collection and audit | [docs/sbom.md](docs/sbom.md) |
 | Locked rules (cheat sheet) | [.cursor/skills/infrazeug-soul/reference-locked.md](.cursor/skills/infrazeug-soul/reference-locked.md) |
 | Milestone scope | [.cursor/skills/infrazeug-soul/milestones.md](.cursor/skills/infrazeug-soul/milestones.md) |
 | Implementation workflow | skill `infrazeug-implement-milestone` |
@@ -33,7 +34,7 @@ Example: *Use the infrazeug-tui subagent to land the M1 TUI MVP per SOUL §6ter.
 
 ## Runnable surface
 
-Playbook CLI (`plan`, `apply`, `test`, `lint`) lives in `infrazeug-api::cli`; pull CLI (`machine`, `plan-op`, `serve-pull`, `bootstrap`) in `infrazeug-api::pull_cli`. Examples and pull binaries call `infrazeug_api::run`; the stock `infrazeug` binary delegates to the same dispatchers. Catalog: [docs/runnable.md](docs/runnable.md).
+Playbook CLI (`plan`, `apply`, `test`, `lint`, `sbom`) lives in `infrazeug-api::cli`; pull CLI (`machine`, `plan-op`, `serve-pull`, `bootstrap`) in `infrazeug-api::pull_cli`. Examples and pull binaries call `infrazeug_api::run`; the stock `infrazeug` binary delegates to the same dispatchers. Catalog: [docs/runnable.md](docs/runnable.md).
 
 ## Current phase
 
