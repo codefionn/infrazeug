@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use infrazeug_api::sbom_hook::{run_hook_warnings, MachineSelector, SbomConfig};
+use infrazeug_api::RunConfig;
 use infrazeug_api::{MachineId, NodeId, SbomExtra as Extra};
 use infrazeug_core::exec::OpExecutor;
 use infrazeug_core::id::{GroupId, Tag};
@@ -326,6 +327,51 @@ async fn static_and_probe_extras_with_osv_mapping() {
         vault.properties["infrazeug:osv:name"],
         "github.com/hashicorp/vault"
     );
+}
+
+#[tokio::test]
+async fn run_config_extras_merge_with_bundle_and_reach_the_hook() {
+    let gid = GroupId(Uuid::new_v4());
+    let web = Group {
+        id: gid,
+        name: "web".into(),
+        vars: VarSet::new(),
+    };
+    let (infra, report) = infra_of(
+        vec![
+            machine("a", vec![gid], vec![]),
+            machine("b", vec![], vec![Tag::new("role", "db")]),
+            machine("c", vec![], vec![]),
+        ],
+        vec![web],
+    );
+    let root = tempfile::tempdir().unwrap();
+    let run = RunConfig::new("t")
+        .sbom_extra(MachineSelector::name("c"), Extra::fixed("by-name", "1"))
+        .sbom_extra(MachineSelector::group("web"), Extra::fixed("by-group", "2"))
+        .sbom_extra(MachineSelector::tag("role=db"), Extra::fixed("by-tag", "3"))
+        .sbom_builtin_probes(false);
+    let bundle =
+        SbomConfig::default().sbom_extra(MachineSelector::All, Extra::fixed("from-bundle", "9"));
+    let merged = bundle.merge(&run.sbom).store_root(root.path());
+    assert_eq!(merged.extras.len(), 4);
+    assert!(!merged.builtin_probes);
+
+    let exec = ProbeExec::new(&[("k3s", 0, K3S)]);
+    let (done, warnings) = run_hook_warnings(&infra, &report, &exec, &merged, true).await;
+    assert_eq!(done.len(), 3);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let apps = |m: &str| -> Vec<String> {
+        stored(root.path(), m)
+            .components
+            .into_iter()
+            .filter(|c| c.kind == ComponentKind::Application)
+            .map(|c| c.name)
+            .collect()
+    };
+    assert_eq!(apps("a"), ["by-group", "from-bundle"]);
+    assert_eq!(apps("b"), ["by-tag", "from-bundle"]);
+    assert_eq!(apps("c"), ["by-name", "from-bundle"]);
 }
 
 #[test]
