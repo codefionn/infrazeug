@@ -230,6 +230,33 @@ fn diff_defaults_and_explicit() {
 }
 
 #[test]
+fn at_accepts_file_stamp_and_rfc3339() {
+    let (_d, st) = fixture();
+    let a = out(&st, &["show", "web-1", "--at", "20231114T221320Z"]);
+    let b = out(&st, &["show", "web-1", "--at", "2023-11-14T22:13:20Z"]);
+    assert_eq!(a, b);
+    assert!(a.contains("old"));
+    let same = out(
+        &st,
+        &[
+            "diff",
+            "web-1",
+            "2023-11-14T22:13:20Z",
+            "2027-01-15T08:00:00Z",
+        ],
+    );
+    let same_stamps = out(
+        &st,
+        &["diff", "web-1", "20231114T221320Z", "20270115T080000Z"],
+    );
+    assert_eq!(same, same_stamps);
+    assert!(
+        usage_err(&st, &["show", "web-1", "--at", "2023-11-14T22:13:20+01:00"])
+            .contains("invalid timestamp")
+    );
+}
+
+#[test]
 fn usage_errors() {
     let (_d, st) = fixture();
     assert!(usage_err(&st, &["show", "nope"]).contains("unknown machine `nope`"));

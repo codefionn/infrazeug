@@ -7,9 +7,21 @@
     ]
   },
   "dataLicense": "CC0-1.0",
-  "documentNamespace": "https://infrazeug.invalid/spdx/web-1/3c4e7ef7a9c67c9b49750622d0f8b24d",
+  "documentNamespace": "https://infrazeug.invalid/spdx/web-1/9b09042525f96e61f5e3fd71b927e06a",
   "name": "web-1",
   "packages": [
+    {
+      "SPDXID": "SPDXRef-OperatingSystem-debian-12",
+      "comment": "Debian GNU/Linux 12 (bookworm)",
+      "copyrightText": "NOASSERTION",
+      "downloadLocation": "NOASSERTION",
+      "filesAnalyzed": false,
+      "licenseConcluded": "NOASSERTION",
+      "licenseDeclared": "NOASSERTION",
+      "name": "debian",
+      "primaryPackagePurpose": "OPERATING-SYSTEM",
+      "versionInfo": "12"
+    },
     {
       "SPDXID": "SPDXRef-Package-1-bash",
       "comment": "arch: amd64",
@@ -203,6 +215,11 @@
     }
   ],
   "relationships": [
+    {
+      "relatedSpdxElement": "SPDXRef-OperatingSystem-debian-12",
+      "relationshipType": "DESCRIBES",
+      "spdxElementId": "SPDXRef-DOCUMENT"
+    },
     {
       "relatedSpdxElement": "SPDXRef-Package-1-bash",
       "relationshipType": "DESCRIBES",

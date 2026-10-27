@@ -1,6 +1,6 @@
-openssl	3.0.11-1	amd64	ii 
-libc6	2.36-9+deb12u4	amd64	ii 
+openssl	3.0.11-1	amd64	ii 	openssl	3.0.11-1
+libc6	2.36-9+deb12u4	amd64	ii 	glibc	2.36-9+deb12u4
 old-thing	1.0	amd64	rc 
 garbage line
-tzdata	2:2024a-0+deb12u1	all	ii 
+tzdata	2:2024a-0+deb12u1	all	ii 	tzdata	2024a-0+deb12u1
 bash	5.2.15-2+b2	amd64	hi 

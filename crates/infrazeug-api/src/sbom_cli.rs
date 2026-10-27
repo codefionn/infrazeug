@@ -233,13 +233,14 @@ fn load_sbom(store: &Store, snap: &infrazeug_sbom::Snapshot) -> Res<Sbom> {
     Ok(cyclonedx::parse(&store.load(snap)?)?)
 }
 
-fn check_stamp(ts: &str) -> Res<()> {
-    if time::is_file_stamp(ts) {
-        Ok(())
-    } else {
-        usage(format!(
-            "invalid timestamp `{ts}` (expected form 20261027T101500Z; see `sbom list`)"
-        ))
+/// Accept the file stamp (`20261027T101500Z`) or RFC3339 UTC
+/// (`2026-10-27T10:15:00Z`) and return the file stamp.
+fn check_stamp(ts: &str) -> Res<String> {
+    match time::to_file_stamp(ts) {
+        Some(s) => Ok(s),
+        None => usage(format!(
+            "invalid timestamp `{ts}` (expected 20261027T101500Z or 2026-10-27T10:15:00Z; see `sbom list`)"
+        )),
     }
 }
 
@@ -264,8 +265,8 @@ fn pick(
     machine: &str,
     ts: &str,
 ) -> Res<infrazeug_sbom::Snapshot> {
-    check_stamp(ts)?;
-    match snaps.iter().find(|s| s.timestamp == ts) {
+    let stamp = check_stamp(ts)?;
+    match snaps.iter().find(|s| s.timestamp == stamp) {
         Some(s) => Ok(s.clone()),
         None => usage(format!(
             "no snapshot `{ts}` for machine `{machine}` (have: {})",

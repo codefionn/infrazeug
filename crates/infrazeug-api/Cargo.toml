@@ -5,6 +5,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "sbom-probe"
+path = "tests/bin/sbom_probe.rs"
+test = false
+doc = false
+
 [dependencies]
 anyhow.workspace = true
 thiserror.workspace = true

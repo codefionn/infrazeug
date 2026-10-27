@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::cyclonedx::sorted_components;
-use crate::{Component, Sbom};
+use crate::{Component, Distro, Sbom};
 
 const EPOCH: &str = "1970-01-01T00:00:00Z";
 const NA: &str = "NOASSERTION";
@@ -70,13 +70,37 @@ fn package(i: usize, c: &Component) -> Value {
     p
 }
 
+/// The host OS as a package: same name and version as the CycloneDX
+/// operating-system component.
+fn os_package(d: &Distro) -> Value {
+    let mut p = json!({
+        "SPDXID": format!("SPDXRef-OperatingSystem-{}", spdx_id_part(&d.qualifier())),
+        "name": d.id,
+        "downloadLocation": NA,
+        "filesAnalyzed": false,
+        "primaryPackagePurpose": "OPERATING-SYSTEM",
+        "licenseConcluded": NA,
+        "licenseDeclared": NA,
+        "copyrightText": NA,
+    });
+    let o = p.as_object_mut().expect("object");
+    if let Some(v) = &d.version_id {
+        o.insert("versionInfo".into(), json!(v));
+    }
+    if let Some(n) = &d.pretty_name {
+        o.insert("comment".into(), json!(n));
+    }
+    p
+}
+
 /// Render SPDX 2.3 JSON (pretty, trailing newline).
 pub fn render(sbom: &Sbom, deterministic: bool) -> String {
     let sorted = sorted_components(sbom);
-    let packages: Vec<Value> = sorted
+    let packages: Vec<Value> = sbom
+        .distro
         .iter()
-        .enumerate()
-        .map(|(i, c)| package(i, c))
+        .map(os_package)
+        .chain(sorted.iter().enumerate().map(|(i, c)| package(i, c)))
         .collect();
     let relationships: Vec<Value> = packages
         .iter()

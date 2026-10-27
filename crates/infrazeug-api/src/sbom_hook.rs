@@ -195,31 +195,57 @@ pub async fn run_hook(
     executor: &dyn OpExecutor,
     cfg: &SbomConfig,
 ) -> Vec<String> {
-    run_hook_warnings(infra, report, executor, cfg).await.0
+    run_hook_warnings(infra, report, executor, cfg, false)
+        .await
+        .0
 }
 
-/// Print a warning to stderr unless a terminal UI owns the screen. The default
-/// tracing filter hides WARN, so stderr is what makes a dropped SBOM visible.
-fn emit_warning(machine: &str, msg: &str) {
+/// Log a warning and, unless `suppress` is set because a terminal UI owns the
+/// screen, write it to `err`. The default tracing filter hides WARN, so the
+/// writer (stderr in production) is what makes a dropped SBOM visible.
+fn emit_warning(err: &mut (dyn std::io::Write + Send), suppress: bool, machine: &str, msg: &str) {
     tracing::warn!(machine = %machine, "sbom: {msg}");
-    if !crate::report_emit::terminal_ui_active() {
-        eprintln!("warning: sbom: {machine}: {msg}");
+    if !suppress {
+        let _ = writeln!(err, "warning: sbom: {machine}: {msg}");
     }
 }
 
-/// Like [`run_hook`], but also returns every `(machine, message)` warning raised.
+/// Like [`run_hook`], but also returns every `(machine, message)` warning
+/// raised. Warnings go to stderr unless `suppress_stderr` is set; the caller
+/// then owns showing the returned warnings.
 pub async fn run_hook_warnings(
     infra: &Infra,
     report: &RunReport,
     executor: &dyn OpExecutor,
     cfg: &SbomConfig,
+    suppress_stderr: bool,
+) -> (Vec<String>, Vec<(String, String)>) {
+    run_hook_warnings_to(
+        infra,
+        report,
+        executor,
+        cfg,
+        suppress_stderr,
+        &mut std::io::stderr(),
+    )
+    .await
+}
+
+/// [`run_hook_warnings`] with an explicit writer for the visible warnings.
+pub async fn run_hook_warnings_to(
+    infra: &Infra,
+    report: &RunReport,
+    executor: &dyn OpExecutor,
+    cfg: &SbomConfig,
+    suppress_stderr: bool,
+    err: &mut (dyn std::io::Write + Send),
 ) -> (Vec<String>, Vec<(String, String)>) {
     let mut warnings: Vec<(String, String)> = Vec::new();
     let store = match cfg.store() {
         Ok(s) => s,
         Err(e) => {
             let msg = format!("no store location, skipping: {e}");
-            emit_warning("-", &msg);
+            emit_warning(err, suppress_stderr, "-", &msg);
             warnings.push(("-".to_string(), msg));
             return (Vec::new(), warnings);
         }
@@ -239,14 +265,14 @@ pub async fn run_hook_warnings(
     let mut stored = Vec::new();
     for (m, (result, soft)) in futures::future::join_all(jobs).await {
         for w in soft {
-            emit_warning(&m.name, &w);
+            emit_warning(err, suppress_stderr, &m.name, &w);
             warnings.push((m.name.clone(), w));
         }
         let sbom = match result {
             Ok(s) => s,
             Err(e) => {
                 let msg = format!("collection failed: {e}");
-                emit_warning(&m.name, &msg);
+                emit_warning(err, suppress_stderr, &m.name, &msg);
                 warnings.push((m.name.clone(), msg));
                 continue;
             }
@@ -255,7 +281,7 @@ pub async fn run_hook_warnings(
             Ok(()) => stored.push(m.name.clone()),
             Err(e) => {
                 let msg = format!("write failed: {e}");
-                emit_warning(&m.name, &msg);
+                emit_warning(err, suppress_stderr, &m.name, &msg);
                 warnings.push((m.name.clone(), msg));
             }
         }
@@ -432,30 +458,82 @@ const BOOL_FLAGS: &[&str] = &[
     "--warnings-as-errors",
 ];
 
-/// Skip launch wrappers (`sudo`, `env VAR=x`, leading `VAR=x`, `exec`, ...)
-/// and return the index of the program word.
-fn program_index(tokens: &[String]) -> usize {
-    let is_assign = |t: &str| {
-        t.split_once('=').is_some_and(|(k, _)| {
-            !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-    };
+fn is_assign(t: &str) -> bool {
+    t.split_once('=').is_some_and(|(k, _)| {
+        !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// Wrapper flags that consume the next token as their value.
+fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
+    if flag.contains('=') {
+        return false;
+    }
+    match wrapper {
+        "sudo" => matches!(
+            flag,
+            "-u" | "-g"
+                | "-C"
+                | "-h"
+                | "-p"
+                | "-r"
+                | "-t"
+                | "-U"
+                | "-T"
+                | "-D"
+                | "--user"
+                | "--group"
+                | "--host"
+                | "--prompt"
+                | "--chdir"
+                | "--close-from"
+                | "--role"
+                | "--type"
+        ),
+        "env" => matches!(flag, "-u" | "-C" | "-S" | "--unset" | "--chdir"),
+        _ => false,
+    }
+}
+
+/// Split launch wrappers (`sudo`, `env VAR=x`, leading `VAR=x`, `exec`, ...)
+/// from the program. Returns the wrappers to keep in front of the program
+/// (`sudo` and `env` with their flags and assignments) and the index of the
+/// program word. `exec`, `command` and `nohup` are shell words that cannot
+/// start an argv, so they are dropped. Leading assignments get an `env` so the
+/// result is a valid argv.
+fn split_wrappers(tokens: &[String]) -> (Vec<String>, usize) {
+    let mut keep: Vec<String> = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
         let t = tokens[i].as_str();
         match t {
             "sudo" | "env" | "exec" | "command" | "nohup" => {
+                let kept = matches!(t, "sudo" | "env");
+                if kept {
+                    keep.push(t.to_string());
+                }
                 i += 1;
-                // Wrapper flags such as `sudo -E` or `env -i`.
-                while i < tokens.len() && tokens[i].starts_with('-') {
-                    i += 1;
+                // Wrapper flags such as `sudo -E`, `sudo -u deploy`, `env -i`.
+                while i < tokens.len() && tokens[i].starts_with('-') && tokens[i] != "--" {
+                    let takes = wrapper_flag_takes_value(t, &tokens[i]);
+                    let width = if takes { 2 } else { 1 };
+                    if kept {
+                        keep.extend(tokens[i..(i + width).min(tokens.len())].iter().cloned());
+                    }
+                    i += width;
                 }
             }
-            _ if is_assign(t) => i += 1,
+            _ if is_assign(t) => {
+                if keep.is_empty() {
+                    keep.push("env".to_string());
+                }
+                keep.push(t.to_string());
+                i += 1;
+            }
             _ => break,
         }
     }
-    i
+    (keep, i)
 }
 
 /// Read a helm/kubectl command prefix when the *executed program* of this
@@ -464,10 +542,9 @@ fn program_index(tokens: &[String]) -> usize {
 /// `--server`, `--token-file`, `--insecure-skip-tls-verify`, ...), except the
 /// namespace selectors, because collection lists all namespaces.
 fn ctx_from_tokens(tokens: &[String]) -> Option<KubeCtx> {
-    let mut i = program_index(tokens);
+    let (mut prefix, mut i) = split_wrappers(tokens);
     let base = |t: &str| t.rsplit('/').next().unwrap_or(t).to_string();
     let first = base(tokens.get(i)?);
-    let mut prefix = Vec::new();
     let is_helm = match first.as_str() {
         "helm" => true,
         "kubectl" => false,
@@ -719,10 +796,39 @@ mod tests {
 
     #[test]
     fn wrappers_and_segments() {
-        let expect = Some(KubeCtx::Helm(vec!["helm".into()]));
-        assert_eq!(ctx_from_tokens(&t("sudo helm list")), expect);
-        assert_eq!(ctx_from_tokens(&t("sudo -E env A=1 helm list")), expect);
-        assert_eq!(ctx_from_tokens(&t("A=1 helm list")), expect);
+        let helm = |s: &str| Some(KubeCtx::Helm(t(s)));
+        assert_eq!(ctx_from_tokens(&t("sudo helm list")), helm("sudo helm"));
+        assert_eq!(
+            ctx_from_tokens(&t("sudo -E env A=1 helm list")),
+            helm("sudo -E env A=1 helm")
+        );
+        // A bare leading assignment is shell syntax; the argv needs `env`.
+        assert_eq!(ctx_from_tokens(&t("A=1 helm list")), helm("env A=1 helm"));
+        assert_eq!(ctx_from_tokens(&t("exec helm list")), helm("helm"));
+        assert_eq!(
+            ctx_from_tokens(&t("sudo -u deploy helm upgrade x")),
+            helm("sudo -u deploy helm")
+        );
+        assert_eq!(
+            ctx_from_tokens(&t("env -u FOO KUBECONFIG=/k helm list")),
+            helm("env -u FOO KUBECONFIG=/k helm")
+        );
+        assert_eq!(
+            ctx_from_tokens(&t("env KUBECONFIG=/k kubectl apply -f x")),
+            Some(KubeCtx::Kubectl(t("env KUBECONFIG=/k kubectl")))
+        );
+        assert_eq!(
+            ctx_from_tokens(&t("sudo k3s kubectl get pods")),
+            Some(KubeCtx::Kubectl(t("sudo k3s kubectl")))
+        );
+        let c = ctx_from_tokens(&t("sudo -u deploy helm upgrade x")).unwrap();
+        let KubeCtx::Helm(p) = c else { panic!() };
+        assert_eq!(
+            infrazeug_sbom::commands::helm_list(&p).join(" "),
+            "sudo -u deploy helm list -A --max 100000 -o json"
+        );
+        // the wrapped program is what decides
+        assert_eq!(ctx_from_tokens(&t("sudo -u deploy ls helm")), None);
         let mut out = BTreeSet::new();
         ctx_from_op(
             &ShellOp::run(vec![

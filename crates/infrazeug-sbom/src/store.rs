@@ -245,11 +245,40 @@ pub fn write_repo_copy_as(
         return Ok(path);
     }
     write_atomic(&path, body)?;
+    remove_stale_repo_copy(dir, machine, format);
     Ok(path)
+}
+
+/// Delete the copy in the other format so a format switch leaves one file.
+fn remove_stale_repo_copy(dir: &Path, machine: &str, format: SbomFormat) {
+    let other = match format {
+        SbomFormat::CycloneDx => SbomFormat::Spdx,
+        SbomFormat::Spdx => SbomFormat::CycloneDx,
+    };
+    let stale = dir.join(format!("{}{}", sanitize(machine), other.repo_suffix()));
+    // Best effort: a stale extra file must not fail the write.
+    let _ = std::fs::remove_file(stale);
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn format_switch_removes_stale_copy() {
+        let d = tempfile::tempdir().unwrap();
+        let cdx = d.path().join("m1.cdx.json");
+        let spdx = d.path().join("m1.spdx.json");
+        super::write_repo_copy(d.path(), "m1", "{}\n").unwrap();
+        assert!(cdx.exists());
+        super::write_repo_copy_as(d.path(), "m1", crate::SbomFormat::Spdx, "{}\n").unwrap();
+        assert!(spdx.exists() && !cdx.exists());
+        super::write_repo_copy(d.path(), "m1", "{}\n").unwrap();
+        assert!(cdx.exists() && !spdx.exists());
+        // Other machines are untouched.
+        super::write_repo_copy(d.path(), "m2", "{}\n").unwrap();
+        super::write_repo_copy_as(d.path(), "m1", crate::SbomFormat::Spdx, "{}\n").unwrap();
+        assert!(d.path().join("m2.cdx.json").exists());
+    }
+
     #[test]
     fn spdx_repo_copy_has_own_suffix() {
         let d = tempfile::tempdir().unwrap();

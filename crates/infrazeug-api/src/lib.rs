@@ -439,7 +439,6 @@ fn apply_needs_vault_unlock(infra: &Infra) -> bool {
     infra.runtime.vault_store.is_some() && !infra.vault_data_keys.is_empty()
 }
 
-#[allow(clippy::too_many_arguments)]
 /// SBOM warnings collected while a terminal UI is active; printed to stderr
 /// after the UI is gone.
 type SbomWarnings = Arc<std::sync::Mutex<Vec<String>>>;
@@ -502,6 +501,7 @@ async fn run_apply_prepared(
                     report,
                     sbom_executor.as_ref(),
                     cfg,
+                    sbom_warnings.is_some(),
                 )
                 .await;
                 // A terminal UI owns the screen: hand the warnings to the TUI

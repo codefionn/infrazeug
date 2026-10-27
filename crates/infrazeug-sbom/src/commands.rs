@@ -21,7 +21,7 @@ pub fn os_packages(pm: PackageManager) -> Vec<String> {
             "dpkg-query",
             "-W",
             "-f",
-            "${Package}\\t${Version}\\t${Architecture}\\t${db:Status-Abbrev}\\n",
+            "${Package}\\t${Version}\\t${Architecture}\\t${db:Status-Abbrev}\\t${source:Package}\\t${source:Version}\\n",
         ],
         PackageManager::Apk => &["cat", "/lib/apk/db/installed"],
         PackageManager::Rpm => &[
@@ -57,6 +57,7 @@ mod tests {
         let a = os_packages(PackageManager::Dpkg);
         assert_eq!(a[0], "dpkg-query");
         assert!(a[3].starts_with("${Package}\\t${Version}\\t${Architecture}"));
+        assert!(a[3].contains("\\t${source:Package}\\t${source:Version}"));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use async_trait::async_trait;
 use infrazeug_api::builder::{self, InfraBuilder};
-use infrazeug_api::sbom_hook::{run_hook_warnings, SbomConfig, SBOM_ENV};
+use infrazeug_api::sbom_hook::{run_hook_warnings, run_hook_warnings_to, SbomConfig, SBOM_ENV};
 use infrazeug_api::{
     apply_bundle, test_infra, ApplyOptions, MachineId, NodeId, PlaybookBundle, Targets, TestOptions,
 };
@@ -235,7 +235,7 @@ async fn one_failing_host_does_not_block_others() {
     let exec = FakeExec {
         broken: vec![bad.id],
     };
-    let (stored, warnings) = run_hook_warnings(&infra, &report, &exec, &cfg).await;
+    let (stored, warnings) = run_hook_warnings(&infra, &report, &exec, &cfg, false).await;
     assert_eq!(stored, ["good"]);
     assert!(warnings.iter().any(|(m, _)| m == "bad"), "{warnings:?}");
     assert!(!warnings.iter().any(|(m, _)| m == "good"));
@@ -253,7 +253,11 @@ struct RecExec {
 impl OpExecutor for RecExec {
     async fn execute(&self, id: MachineId, op: &ShellOp) -> ShellResult<ExecOutput> {
         if let ShellOp::Run { argv, .. } = op {
-            if argv[0] == "kubectl" || argv[0] == "k3s" || argv[0] == "helm" {
+            if argv
+                .iter()
+                .take(6)
+                .any(|a| matches!(a.as_str(), "kubectl" | "k3s" | "helm"))
+            {
                 self.seen.lock().unwrap().push(argv.clone());
                 return Ok(ExecOutput {
                     exit_code: 1,
@@ -300,7 +304,7 @@ async fn helm_install_is_not_a_cluster_node_but_real_kubectl_is() {
     let exec = RecExec {
         seen: Default::default(),
     };
-    let (stored, warnings) = run_hook_warnings(&infra, &report, &exec, &cfg).await;
+    let (stored, warnings) = run_hook_warnings(&infra, &report, &exec, &cfg, false).await;
     assert_eq!(stored, ["host"]);
     assert!(exec.seen.lock().unwrap().is_empty(), "no cluster query");
     assert!(warnings.is_empty(), "{warnings:?}");
@@ -321,7 +325,7 @@ async fn helm_install_is_not_a_cluster_node_but_real_kubectl_is() {
     let exec = RecExec {
         seen: Default::default(),
     };
-    let (_, warnings) = run_hook_warnings(&infra, &report, &exec, &cfg).await;
+    let (_, warnings) = run_hook_warnings(&infra, &report, &exec, &cfg, false).await;
     let seen = exec.seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "{seen:?}");
     let cmd = seen[0].join(" ");
@@ -335,5 +339,66 @@ async fn helm_install_is_not_a_cluster_node_but_real_kubectl_is() {
             .iter()
             .any(|(m, w)| m == "host" && w.contains("kubectl get pods failed")),
         "{warnings:?}"
+    );
+}
+
+#[tokio::test]
+async fn suppressed_warnings_are_returned_not_printed() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = SbomConfig::default().store_root(root.path());
+    let inputs = || hook_inputs(vec![vec!["kubectl", "apply", "-f", "a.yaml"]]);
+    let exec = || RecExec {
+        seen: Default::default(),
+    };
+
+    let (infra, report) = inputs();
+    let mut quiet = Vec::new();
+    let (_, warnings) =
+        run_hook_warnings_to(&infra, &report, &exec(), &cfg, true, &mut quiet).await;
+    assert!(
+        warnings
+            .iter()
+            .any(|(_, w)| w.contains("kubectl get pods failed")),
+        "{warnings:?}"
+    );
+    assert!(quiet.is_empty(), "{}", String::from_utf8_lossy(&quiet));
+
+    let (infra, report) = inputs();
+    let mut loud = Vec::new();
+    let (_, warnings) =
+        run_hook_warnings_to(&infra, &report, &exec(), &cfg, false, &mut loud).await;
+    let text = String::from_utf8(loud).unwrap();
+    assert!(!warnings.is_empty());
+    for (machine, msg) in &warnings {
+        assert!(
+            text.contains(&format!("warning: sbom: {machine}: {msg}\n")),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn env_and_sudo_wrappers_reach_the_collection_command() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = SbomConfig::default().store_root(root.path());
+    let (infra, report) = hook_inputs(vec![vec![
+        "env",
+        "KUBECONFIG=/k",
+        "kubectl",
+        "apply",
+        "-f",
+        "a.yaml",
+    ]]);
+    let exec = RecExec {
+        seen: Default::default(),
+    };
+    run_hook_warnings(&infra, &report, &exec, &cfg, true).await;
+    let seen = exec.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(
+        seen[0]
+            .join(" ")
+            .starts_with("env KUBECONFIG=/k kubectl get pods"),
+        "{seen:?}"
     );
 }

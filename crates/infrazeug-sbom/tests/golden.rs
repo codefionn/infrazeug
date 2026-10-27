@@ -121,7 +121,14 @@ fn spdx_has_required_fields() {
     let pkgs = v["packages"].as_array().unwrap();
     assert!(!pkgs.is_empty());
     let mut ids = std::collections::BTreeSet::new();
-    for p in pkgs {
+    let os: Vec<_> = pkgs
+        .iter()
+        .filter(|p| p["primaryPackagePurpose"] == "OPERATING-SYSTEM")
+        .collect();
+    assert_eq!(os.len(), 1);
+    assert_eq!(os[0]["name"], "debian");
+    assert_eq!(os[0]["versionInfo"], "12");
+    for p in pkgs.iter().filter(|p| p["primaryPackagePurpose"].is_null()) {
         let id = p["SPDXID"].as_str().unwrap();
         assert!(id.starts_with("SPDXRef-"));
         assert!(id
@@ -133,6 +140,7 @@ fn spdx_has_required_fields() {
         assert_eq!(p["externalRefs"][0]["referenceCategory"], "PACKAGE-MANAGER");
         assert_eq!(p["externalRefs"][0]["referenceType"], "purl");
     }
+    ids.insert(os[0]["SPDXID"].as_str().unwrap().to_string());
     let rels = v["relationships"].as_array().unwrap();
     assert_eq!(rels.len(), pkgs.len());
     assert!(rels.iter().all(|r| r["relationshipType"] == "DESCRIBES"

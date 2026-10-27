@@ -1,7 +1,7 @@
 {
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:131335b9-f74c-5315-b5aa-cdd5b5fa2eb6",
+  "serialNumber": "urn:uuid:3652cbf9-1dfa-5542-9c3a-e9b20274e9a4",
   "version": 1,
   "metadata": {
     "tools": {
@@ -54,6 +54,14 @@
         {
           "name": "infrazeug:arch",
           "value": "amd64"
+        },
+        {
+          "name": "infrazeug:source-name",
+          "value": "glibc"
+        },
+        {
+          "name": "infrazeug:source-version",
+          "value": "2.36-9+deb12u4"
         }
       ]
     },
@@ -67,6 +75,14 @@
         {
           "name": "infrazeug:arch",
           "value": "amd64"
+        },
+        {
+          "name": "infrazeug:source-name",
+          "value": "openssl"
+        },
+        {
+          "name": "infrazeug:source-version",
+          "value": "3.0.11-1"
         }
       ]
     },
@@ -80,6 +96,14 @@
         {
           "name": "infrazeug:arch",
           "value": "all"
+        },
+        {
+          "name": "infrazeug:source-name",
+          "value": "tzdata"
+        },
+        {
+          "name": "infrazeug:source-version",
+          "value": "2024a-0+deb12u1"
         }
       ]
     },

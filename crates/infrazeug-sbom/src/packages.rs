@@ -31,12 +31,31 @@ fn package(
     }
 }
 
+/// Property names for the source package of a binary package. OSV keys distro
+/// advisories by source package, so the audit needs these.
+pub const SOURCE_NAME: &str = "infrazeug:source-name";
+pub const SOURCE_VERSION: &str = "infrazeug:source-version";
+
+fn with_source(mut c: Component, name: Option<&str>, version: Option<&str>) -> Component {
+    if let Some(n) = name {
+        c.properties.insert(SOURCE_NAME.to_string(), n.to_string());
+    }
+    if let Some(v) = version {
+        c.properties
+            .insert(SOURCE_VERSION.to_string(), v.to_string());
+    }
+    c
+}
+
 fn nonempty(s: &str) -> Option<&str> {
     let s = s.trim();
     (!s.is_empty() && s != "(none)").then_some(s)
 }
 
-/// Parse `dpkg-query -W -f '${Package}\t${Version}\t${Architecture}\t${db:Status-Abbrev}\n'`.
+/// Parse `dpkg-query -W -f '${Package}\t${Version}\t${Architecture}\t${db:Status-Abbrev}\t${source:Package}\t${source:Version}\n'`.
+///
+/// The two source columns are optional and become the `infrazeug:source-*`
+/// properties.
 ///
 /// Rows whose status is not installed (`rc`, `un`, ...) are dropped. A leading
 /// `N:` in the version is the epoch and moves to the purl qualifier.
@@ -59,28 +78,32 @@ pub fn parse_dpkg(out: &str, distro: Option<&Distro>) -> Vec<Component> {
                 }
                 _ => (None, ver),
             };
-            Some(package(
-                PackageManager::Dpkg,
-                distro,
-                name,
-                ver,
-                arch,
-                epoch,
-            ))
+            let c = package(PackageManager::Dpkg, distro, name, ver, arch, epoch);
+            let src = |i: usize| f.get(i).and_then(|s| nonempty(s));
+            Some(with_source(c, src(4), src(5)))
         })
         .collect()
 }
 
 /// Parse the apk installed database (`/lib/apk/db/installed`): blank-line
-/// separated blocks of `P:` name, `V:` version, `A:` architecture lines.
+/// separated blocks of `P:` name, `V:` version, `A:` architecture and `o:`
+/// origin (source package) lines.
 pub fn parse_apk(db: &str, distro: Option<&Distro>) -> Vec<Component> {
     let mut out = Vec::new();
-    let mut cur: (Option<&str>, Option<&str>, Option<&str>) = (None, None, None);
-    let mut flush = |cur: &mut (Option<&str>, Option<&str>, Option<&str>)| {
-        if let (Some(n), Some(v), arch) = *cur {
-            out.push(package(PackageManager::Apk, distro, n, v, arch, None));
+    type Cur<'a> = (
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    );
+    let mut cur: Cur = (None, None, None, None);
+    let mut flush = |cur: &mut Cur| {
+        if let (Some(n), Some(v), arch, origin) = *cur {
+            let c = package(PackageManager::Apk, distro, n, v, arch, None);
+            // The origin package shares the binary package's version.
+            out.push(with_source(c, origin, origin.map(|_| v)));
         }
-        *cur = (None, None, None);
+        *cur = (None, None, None, None);
     };
     for line in db.lines() {
         let line = line.trim_end();
@@ -92,6 +115,8 @@ pub fn parse_apk(db: &str, distro: Option<&Distro>) -> Vec<Component> {
             cur.1 = nonempty(v);
         } else if let Some(v) = line.strip_prefix("A:") {
             cur.2 = nonempty(v);
+        } else if let Some(v) = line.strip_prefix("o:") {
+            cur.3 = nonempty(v);
         }
     }
     flush(&mut cur);
@@ -172,6 +197,20 @@ mod tests {
     }
 
     #[test]
+    fn dpkg_source_properties() {
+        let c = parse_dpkg(
+            include_str!("../tests/fixtures/dpkg-query.txt"),
+            Some(&d("debian", "12")),
+        );
+        let libc = c.iter().find(|c| c.name == "libc6").unwrap();
+        assert_eq!(libc.properties[SOURCE_NAME], "glibc");
+        assert_eq!(libc.properties[SOURCE_VERSION], "2.36-9+deb12u4");
+        // Short rows have no source columns.
+        let bash = c.iter().find(|c| c.name == "bash").unwrap();
+        assert!(bash.properties.is_empty());
+    }
+
+    #[test]
     fn dpkg_epoch() {
         let c = parse_dpkg(
             include_str!("../tests/fixtures/dpkg-query.txt"),
@@ -205,6 +244,9 @@ mod tests {
             "pkg:apk/alpine/musl@1.2.4-r2?arch=x86_64&distro=alpine-3.19"
         );
         assert_eq!(c[1].name, "libstdc++");
+        assert_eq!(c[1].properties[SOURCE_NAME], "gcc");
+        assert_eq!(c[1].properties[SOURCE_VERSION], "13.2.1_git20231014-r0");
+        assert!(c[0].properties.is_empty());
         assert!(c[1].purl.contains("libstdc%2B%2B@"));
         // Last block has no trailing blank line and no arch.
         assert_eq!(c[2].name, "busybox");
