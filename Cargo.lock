@@ -2356,6 +2356,7 @@ dependencies = [
  "clap",
  "futures",
  "hex",
+ "infrazeug-api",
  "infrazeug-build",
  "infrazeug-core",
  "infrazeug-emulate",

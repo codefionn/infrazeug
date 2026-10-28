@@ -216,7 +216,13 @@ fn offline_uses_cache_at_any_age_and_never_connects() {
     let trap = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     trap.set_nonblocking(true).unwrap();
     let trap_addr = trap.local_addr().unwrap();
+    // Point the configured OSV base URL at the trap, so a client built from
+    // the environment (as the online path does) would connect to it.
+    // No other test in this binary reads the variable.
+    std::env::set_var(osv::URL_ENV, format!("http://{trap_addr}"));
+    assert_eq!(osv::base_url(), format!("http://{trap_addr}"));
     let (a, _) = osv::resolve_blocking(&qs, None, &cache, 1000 + 100 * QUERY_TTL_SECS).unwrap();
+    std::env::remove_var(osv::URL_ENV);
     assert!(a[&qs[0]].is_some(), "stale cache still answers offline");
     assert!(a[&qs[1]].is_none(), "uncached query stays unanswered");
     assert_eq!(s.mock.batches.lock().unwrap().len(), requests);

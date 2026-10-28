@@ -1,7 +1,8 @@
 //! Real-process exit codes for `sbom`: the in-process tests cannot see
 //! `process::exit`.
 //!
-//! Needs the test-only binary: `cargo test -p infrazeug-api --features sbom-probe`.
+//! The test-only binary is enabled for test builds by a self dev-dependency;
+//! `--features sbom-probe` also works.
 
 #![cfg(feature = "sbom-probe")]
 
