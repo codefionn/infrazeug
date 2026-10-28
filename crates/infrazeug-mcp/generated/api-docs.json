@@ -347,6 +347,15 @@
       "doc": "Vault store directory (keys/, files/). None = no vault.\n\nReturns a duplicate of the value. Read more\n\nPerforms copy-assignment from source . Read more\n\nFormats the value using the given formatter. Read more\n\nReturns the “default value” for a type. Read more\n\nGets the TypeId of self . Read more"
     },
     {
+      "id": "infrazeug_api::SbomExtra",
+      "crate_name": "infrazeug-api",
+      "kind": "enum",
+      "name": "SbomExtra",
+      "path": "infrazeug_api::SbomExtra",
+      "summary": "An extra component for the SBOM of matching machines.",
+      "doc": "An extra component for the SBOM of matching machines.\n\nA component with a known version.\n\nA component probed by running argv and matching regex (one capture group) against its stdout. The program is only run if it exists.\n\nPackage URL (a template with {version} for a probe).\n\nOSV ecosystem and package name used by sbom audit .\n\nCPE 2.3 string (a template with {version} for a probe)."
+    },
+    {
       "id": "infrazeug_api::SbomFormat",
       "crate_name": "infrazeug-api",
       "kind": "enum",
@@ -1451,7 +1460,25 @@
       "name": "sbom_hook",
       "path": "infrazeug_api::sbom_hook",
       "summary": "Post-apply SBOM collection.",
-      "doc": "Post-apply SBOM collection. After a successful real apply, each eligible machine is queried with read-only shell commands (os-release, the package database, and helm list / kubectl get pods where a helm or kubectl node ran) over the executor the apply used. Nothing here adds plan nodes, so plan digests, sealed plans and postcard wire types are unchanged. Every per-host failure is a warning; the apply result is never affected. Per-machine opt-in/out lives on SbomConfig (by machine name), not on Machine , because Machine is serialized. Known gap: helm/kubectl nodes created at runtime by dynamic groups are not in Infra::nodes , so their cluster contents are not collected."
+      "doc": "Post-apply SBOM collection. After a successful real apply, each eligible machine is queried with read-only shell commands (os-release, the package database, and helm list / kubectl get pods where a helm or kubectl node ran) over the executor the apply used. Nothing here adds plan nodes, so plan digests, sealed plans and postcard wire types are unchanged. Every per-host failure is a warning; the apply result is never affected. After the cluster contents, built-in probes (k3s, rke2, helm, kubectl) and the extras from SbomConfig::sbom_extra run on the machines they match. A probe only runs if its program exists ( command -v ); a missing program is silent, a failing one is a warning and the component is left out. On a machine with a kubectl node, every container image the pods use is also scanned on that node (see SbomConfig::sbom_scan_images ): a read-only containerd mount, no registry pulls. Its packages become child components of the image. One failing image is one warning. Per-machine opt-in/out lives on SbomConfig (by machine name), not on Machine , because Machine is serialized. Known gap: helm/kubectl nodes created at runtime by dynamic groups are not in Infra::nodes , so their cluster contents are not collected."
+    },
+    {
+      "id": "infrazeug_api::sbom_hook::DEFAULT_IMAGE_SCAN_LIMIT",
+      "crate_name": "infrazeug-api",
+      "kind": "constant",
+      "name": "DEFAULT_IMAGE_SCAN_LIMIT",
+      "path": "infrazeug_api::sbom_hook::DEFAULT_IMAGE_SCAN_LIMIT",
+      "summary": "Default for `SbomConfig::sbom_image_scan_limit`.",
+      "doc": "Default for SbomConfig::sbom_image_scan_limit ."
+    },
+    {
+      "id": "infrazeug_api::sbom_hook::MachineSelector",
+      "crate_name": "infrazeug-api",
+      "kind": "enum",
+      "name": "MachineSelector",
+      "path": "infrazeug_api::sbom_hook::MachineSelector",
+      "summary": "Which machines an extra applies to.",
+      "doc": "Which machines an extra applies to.\n\nEvery machine.\n\nThe machine with this name.\n\nMachines in the group with this name. A name no group has matches nothing.\n\nMachines with this tag: key matches the key, key=value both.\n\nTrue when m is selected. Groups are looked up by name in infra ."
     },
     {
       "id": "infrazeug_api::sbom_hook::SBOM_ENV",
@@ -1469,7 +1496,7 @@
       "name": "SbomConfig",
       "path": "infrazeug_api::sbom_hook::SbomConfig",
       "summary": "SBOM settings carried by `RunConfig` and the playbook bundle.",
-      "doc": "SBOM settings carried by RunConfig and the playbook bundle. Precedence, highest first: CLI flags ( --no-sbom , --sbom-repo , INFRAZEUG_SBOM ; see SbomConfig::resolve ), then values set on the playbook bundle, then values set on RunConfig (see SbomConfig::merge ). Scalars ( repo_dir , repo_format , keep , store_root , store_name ) take the first value that is set. exclude and include_local are unioned. enabled is switched off if either side disables it, so no layer can silently re-enable what another turned off.\n\nMaster switch (builder side). --no-sbom and INFRAZEUG_SBOM=0 also disable.\n\nLocal machines (by name) to collect; Local is skipped otherwise.\n\nMachines (by name) never collected.\n\nDeterministic <dir>/<machine>.cdx.json copy for committing; never git-committed.\n\nFormat of the repo copy ( <machine>.cdx.json or <machine>.spdx.json ); None means CycloneDX. The home store is always CycloneDX."
+      "doc": "SBOM settings carried by RunConfig and the playbook bundle. Precedence, highest first: CLI flags ( --no-sbom , --sbom-repo , INFRAZEUG_SBOM ; see SbomConfig::resolve ), then values set on the playbook bundle, then values set on RunConfig (see SbomConfig::merge ). Scalars ( repo_dir , repo_format , keep , store_root , store_name ) take the first value that is set. exclude and include_local are unioned. enabled is switched off if either side disables it, so no layer can silently re-enable what another turned off. extras are unioned. builtin_probes is ANDed like enabled , as is scan_images . image_scan_limit and image_cache take the first value that is set.\n\nMaster switch (builder side). --no-sbom and INFRAZEUG_SBOM=0 also disable.\n\nLocal machines (by name) to collect; Local is skipped otherwise.\n\nMachines (by name) never collected.\n\nDeterministic <dir>/<machine>.cdx.json copy for committing; never git-committed.\n\nFormat of the repo copy ( <machine>.cdx.json or <machine>.spdx.json ); None means CycloneDX. The home store is always CycloneDX."
     },
     {
       "id": "infrazeug_api::sbom_hook::env_value",
@@ -1582,11 +1609,11 @@
     {
       "id": "infrazeug_api::uuid",
       "crate_name": "infrazeug-api",
-      "kind": "fn",
+      "kind": "macro",
       "name": "uuid",
       "path": "infrazeug_api::uuid",
-      "summary": "Parse a UUID v4 literal at compile time or runtime.",
-      "doc": "Parse a UUID v4 literal at compile time or runtime."
+      "summary": "API documentation for the Rust `uuid` macro in crate `infrazeug_api`.",
+      "doc": ""
     },
     {
       "id": "infrazeug_api::vars",
