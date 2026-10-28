@@ -964,10 +964,18 @@ fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
     if flag.contains('=') {
         return false;
     }
-    // Combined short flags such as `sudo -iu deploy`: the last letter decides.
+    // Combined short flags such as `sudo -iu deploy`: walk the letters left to
+    // right. The first letter that takes a value consumes the next token only
+    // when it is the last letter; otherwise the rest is an attached value
+    // (`-uroot`).
     if wrapper == "sudo" && flag.len() > 2 && !flag.starts_with("--") {
-        let last = flag.chars().last().expect("non-empty");
-        return wrapper_flag_takes_value(wrapper, &format!("-{last}"));
+        let letters: Vec<char> = flag.chars().skip(1).collect();
+        for (idx, l) in letters.iter().enumerate() {
+            if wrapper_flag_takes_value(wrapper, &format!("-{l}")) {
+                return idx == letters.len() - 1;
+            }
+        }
+        return false;
     }
     match wrapper {
         "sudo" => matches!(
@@ -1374,6 +1382,14 @@ mod tests {
         assert_eq!(
             ctx_from_tokens(&t("sudo -iu deploy helm list")),
             helm("sudo -iu deploy helm")
+        );
+        assert_eq!(
+            ctx_from_tokens(&t("sudo -uroot helm list")),
+            helm("sudo -uroot helm")
+        );
+        assert_eq!(
+            ctx_from_tokens(&t("sudo -iuroot helm list")),
+            helm("sudo -iuroot helm")
         );
         assert_eq!(
             ctx_from_tokens(&t("sudo -Eu deploy kubectl get pods")),
