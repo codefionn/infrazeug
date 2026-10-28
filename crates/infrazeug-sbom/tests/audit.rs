@@ -777,17 +777,29 @@ fn vex_has_one_entry_per_id_with_per_affect_analysis_and_cvss_method() {
     let dsa: Vec<_> = vulns.iter().filter(|x| x["id"] == "DSA-1").collect();
     assert_eq!(dsa.len(), 1, "one entry for a mixed id");
     assert_eq!(dsa[0]["analysis"]["state"], "in_triage");
-    let state = |r: &str| {
+    let status = |r: &str| {
         dsa[0]["affects"]
             .as_array()
             .unwrap()
             .iter()
             .find(|a| a["ref"].as_str().unwrap().contains(r))
-            .unwrap()["properties"][0]["value"]
+            .unwrap()["versions"][0]["status"]
             .clone()
     };
-    assert_eq!(state("libssl3"), "not_affected");
-    assert_eq!(state("openssl@"), "in_triage");
+    assert_eq!(status("libssl3"), "unaffected");
+    assert_eq!(status("openssl@"), "affected");
+    for vu in vulns {
+        for a in vu["affects"].as_array().unwrap() {
+            for k in a.as_object().unwrap().keys() {
+                assert!(k == "ref" || k == "versions", "schema-invalid key {k}");
+            }
+        }
+    }
+    let props = dsa[0]["properties"].as_array().unwrap();
+    assert!(props
+        .iter()
+        .any(|p| p["name"] == "infrazeug:not-affected"
+            && p["value"].as_str().unwrap().contains("patched")));
     assert_eq!(dsa[0]["ratings"][0]["method"], "CVSSv31");
 
     // A 3.0 vector is labelled CVSSv3.
@@ -805,6 +817,21 @@ fn vex_has_one_entry_per_id_with_per_affect_analysis_and_cvss_method() {
         .find(|x| x["id"] == id.as_str())
         .unwrap();
     assert_eq!(e["ratings"][0]["method"], "CVSSv3");
+}
+
+#[test]
+fn vex_names_via_in_vulnerability_properties() {
+    let (r, _) = audit_php(&server(), &Ignore::default());
+    let v: Value = serde_json::from_str(&vex::render(&r, "t")).unwrap();
+    let e = v["vulnerabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "DSA-OLD")
+        .unwrap();
+    let props = e["properties"].as_array().unwrap();
+    assert!(props.iter().any(|p| p["name"] == "infrazeug:via"
+        && p["value"].as_str().unwrap().ends_with("shop/php:8.2-fpm (helm web/shop)")));
 }
 
 #[test]

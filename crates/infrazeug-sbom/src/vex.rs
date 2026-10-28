@@ -3,8 +3,9 @@
 //! One entry per vulnerability id. Active findings are `in_triage`; suppressed
 //! ones are `not_affected` with the ignore reason as detail. When one id is
 //! active on some components and suppressed on others, the entry is
-//! `in_triage` and each `affects` item carries its own state in the
-//! `infrazeug:analysis` property. `affects` points at the `bom-ref` of the
+//! `in_triage`. Each `affects` item carries `versions` with status
+//! `affected` or `unaffected`, and suppression reasons and `via` go in
+//! vulnerability-level properties. `affects` points at the `bom-ref` of the
 //! component in the snapshot, which stays untouched.
 
 use serde_json::{json, Value};
@@ -45,24 +46,36 @@ pub fn render(report: &MachineReport, timestamp: &str) -> String {
             refs.dedup_by_key(|(r, _)| *r);
             let affects: Vec<Value> = refs
                 .iter()
-                .map(|(r, f)| {
-                    let state = if f.suppressed.is_some() {
-                        "not_affected"
-                    } else {
-                        "in_triage"
-                    };
-                    let mut a = json!({
+                .map(|(r, f)| match &f.version {
+                    Some(ver) => json!({
                         "ref": r,
-                        "properties": [{"name": "infrazeug:analysis", "value": state}],
-                    });
-                    if let Some(reason) = &f.suppressed {
-                        a["properties"]
-                            .as_array_mut()
-                            .expect("array")
-                            .push(json!({"name": "infrazeug:reason", "value": reason}));
-                    }
-                    a
+                        "versions": [{
+                            "version": ver,
+                            "status": if f.suppressed.is_some() { "unaffected" } else { "affected" },
+                        }],
+                    }),
+                    None => json!({"ref": r}),
                 })
+                .collect();
+            // Per-ref notes live in vulnerability-level properties because the
+            // schema allows only `ref` and `versions` inside `affects` items.
+            let mut notes: Vec<(&str, String)> = Vec::new();
+            for f in &group {
+                if let Some(reason) = &f.suppressed {
+                    notes.push((
+                        "infrazeug:not-affected",
+                        format!("{}: {reason}", f.bom_ref),
+                    ));
+                }
+                if let Some(via) = &f.via {
+                    notes.push(("infrazeug:via", format!("{}: {via}", f.bom_ref)));
+                }
+            }
+            notes.sort();
+            notes.dedup();
+            let properties: Vec<Value> = notes
+                .into_iter()
+                .map(|(n, v)| json!({"name": n, "value": v}))
                 .collect();
             let mut v = json!({
                 "id": id,
@@ -72,6 +85,9 @@ pub fn render(report: &MachineReport, timestamp: &str) -> String {
                 "analysis": analysis,
                 "affects": affects,
             });
+            if !properties.is_empty() {
+                v["properties"] = json!(properties);
+            }
             if let Some(fix) = &first.fixed {
                 v["recommendation"] = json!(format!("Upgrade to {fix}"));
             }

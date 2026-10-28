@@ -159,7 +159,7 @@ Exit codes:
 
 A network error without `--offline` exits 2 and prints no partial result.
 
-After an audit, `<timestamp>.vex.json` is written next to the audited snapshot. It is a CycloneDX 1.6 document with one `vulnerabilities[]` entry per advisory id. The entry is `in_triage` if any affected component has an active finding, and `not_affected` (detail is the reason) if all are suppressed. Each `affects` item has an `infrazeug:analysis` property with its own state, so an id that is suppressed on one component and active on another appears once. The rating method is `CVSSv3` or `CVSSv31`, following the vector prefix. The `.cdx.json` snapshot is never modified.
+After an audit, `<timestamp>.vex.json` is written next to the audited snapshot. It is a CycloneDX 1.6 document with one `vulnerabilities[]` entry per advisory id. The entry is `in_triage` if any affected component has an active finding, and `not_affected` (detail is the reason) if all are suppressed. Each `affects` item has only `ref` and `versions`, where the status is `affected` for active findings and `unaffected` for suppressed ones, so an id that is suppressed on one component and active on another appears once. Suppression reasons (`infrazeug:not-affected`) and the image and helm release of nested packages (`infrazeug:via`) are vulnerability-level properties of the form `<bom-ref>: <text>`, because the schema forbids extra keys inside `affects` items. The rating method is `CVSSv3` or `CVSSv31`, following the vector prefix. The `.cdx.json` snapshot is never modified.
 
 ## Ignore file
 
