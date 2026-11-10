@@ -383,6 +383,14 @@ pub struct OidcConfigInput {
     pub grant_types: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response_types: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_token_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_token_role_assertion: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_token_role_assertion: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id_token_userinfo_assertion: Option<bool>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -422,6 +430,15 @@ pub struct OidcConfig {
     pub grant_types: Vec<String>,
     #[serde(default)]
     pub response_types: Vec<String>,
+    // ZITADEL omits protobuf defaults from reads: a bearer access token and the
+    // disabled assertions come back absent, so they decode as None/false.
+    pub access_token_type: Option<String>,
+    #[serde(default)]
+    pub access_token_role_assertion: bool,
+    #[serde(default)]
+    pub id_token_role_assertion: bool,
+    #[serde(default)]
+    pub id_token_userinfo_assertion: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

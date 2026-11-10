@@ -230,6 +230,15 @@ pub struct EnsureOidcAppInput {
     pub auth_method_type: Option<String>,
     pub grant_types: Option<Vec<String>>,
     pub response_types: Option<Vec<String>>,
+    /// Leave `None` to keep whatever ZITADEL currently uses. The enum defaults
+    /// to `OIDC_TOKEN_TYPE_BEARER` and is omitted from reads.
+    pub access_token_type: Option<String>,
+    pub access_token_role_assertion: Option<bool>,
+    pub id_token_role_assertion: Option<bool>,
+    /// Assert the userinfo claims inside the ID token. Required by relying
+    /// parties that map the login from the ID token alone and cannot query the
+    /// UserInfo endpoint.
+    pub id_token_userinfo_assertion: Option<bool>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EnsureOidcAppOutput {
@@ -242,6 +251,10 @@ pub struct EnsureOidcAppOutput {
     pub auth_method_type: Option<String>,
     pub grant_types: Vec<String>,
     pub response_types: Vec<String>,
+    pub access_token_type: Option<String>,
+    pub access_token_role_assertion: bool,
+    pub id_token_role_assertion: bool,
+    pub id_token_userinfo_assertion: bool,
     /// Returned only on create. Capture this value to a mutable vault immediately.
     pub client_secret: Option<String>,
 }
@@ -261,6 +274,10 @@ fn oidc_state(app: App, client_secret: Option<String>) -> ResourceResult<EnsureO
         auth_method_type: config.auth_method_type,
         grant_types: config.grant_types,
         response_types: config.response_types,
+        access_token_type: config.access_token_type,
+        access_token_role_assertion: config.access_token_role_assertion,
+        id_token_role_assertion: config.id_token_role_assertion,
+        id_token_userinfo_assertion: config.id_token_userinfo_assertion,
         client_secret,
     })
 }
@@ -290,6 +307,19 @@ fn config_input(s: &EnsureOidcAppInput, c: Option<&EnsureOidcAppOutput>) -> Oidc
             .response_types
             .clone()
             .or_else(|| c.map(|v| v.response_types.clone())),
+        access_token_type: s
+            .access_token_type
+            .clone()
+            .or_else(|| c.and_then(|v| v.access_token_type.clone())),
+        access_token_role_assertion: s
+            .access_token_role_assertion
+            .or_else(|| c.map(|v| v.access_token_role_assertion)),
+        id_token_role_assertion: s
+            .id_token_role_assertion
+            .or_else(|| c.map(|v| v.id_token_role_assertion)),
+        id_token_userinfo_assertion: s
+            .id_token_userinfo_assertion
+            .or_else(|| c.map(|v| v.id_token_userinfo_assertion)),
     }
 }
 fn list_eq(a: &[String], b: &[String]) -> bool {
@@ -354,6 +384,10 @@ impl Resource for OidcAppResource {
             auth_method_type: s.auth_method_type.clone(),
             grant_types: s.grant_types.clone().unwrap_or_default(),
             response_types: s.response_types.clone().unwrap_or_default(),
+            access_token_type: s.access_token_type.clone(),
+            access_token_role_assertion: s.access_token_role_assertion.unwrap_or(false),
+            id_token_role_assertion: s.id_token_role_assertion.unwrap_or(false),
+            id_token_userinfo_assertion: s.id_token_userinfo_assertion.unwrap_or(false),
             client_secret: created.client_secret,
         })
     }
@@ -394,6 +428,27 @@ impl Resource for OidcAppResource {
             .is_some_and(|v| !list_eq(v, &c.response_types))
         {
             changes.push("response_types");
+        }
+        if s.access_token_type
+            .as_ref()
+            .is_some_and(|v| Some(v) != c.access_token_type.as_ref())
+        {
+            changes.push("access_token_type");
+        }
+        if s.access_token_role_assertion
+            .is_some_and(|v| v != c.access_token_role_assertion)
+        {
+            changes.push("access_token_role_assertion");
+        }
+        if s.id_token_role_assertion
+            .is_some_and(|v| v != c.id_token_role_assertion)
+        {
+            changes.push("id_token_role_assertion");
+        }
+        if s.id_token_userinfo_assertion
+            .is_some_and(|v| v != c.id_token_userinfo_assertion)
+        {
+            changes.push("id_token_userinfo_assertion");
         }
         drift(changes)
     }
@@ -885,6 +940,45 @@ mod tests {
         assert_eq!(resource.diff(&spec, &current), Drift::InSync);
         let changed = EnsureProjectInput {
             project_role_check: Some(true),
+            ..spec
+        };
+        assert!(matches!(
+            resource.diff(&changed, &current),
+            Drift::Drifted(_)
+        ));
+    }
+
+    #[test]
+    fn only_declared_oidc_app_fields_drift() {
+        let resource = OidcAppResource(ZitadelClientSource::vault("id.vault"));
+        let current = EnsureOidcAppOutput {
+            id: "app".into(),
+            client_id: "client".into(),
+            name: "sftpgo".into(),
+            redirect_uris: vec!["https://files.example/web/oidc/redirect".into()],
+            post_logout_redirect_uris: vec![],
+            app_type: None,
+            auth_method_type: None,
+            grant_types: vec!["OIDC_GRANT_TYPE_AUTHORIZATION_CODE".into()],
+            response_types: vec!["OIDC_RESPONSE_TYPE_CODE".into()],
+            access_token_type: Some("OIDC_TOKEN_TYPE_JWT".into()),
+            access_token_role_assertion: true,
+            id_token_role_assertion: true,
+            id_token_userinfo_assertion: true,
+            client_secret: None,
+        };
+        let spec = EnsureOidcAppInput {
+            name: "sftpgo".into(),
+            redirect_uris: Some(current.redirect_uris.clone()),
+            access_token_type: Some("OIDC_TOKEN_TYPE_JWT".into()),
+            access_token_role_assertion: Some(true),
+            id_token_role_assertion: Some(true),
+            id_token_userinfo_assertion: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(resource.diff(&spec, &current), Drift::InSync);
+        let changed = EnsureOidcAppInput {
+            id_token_userinfo_assertion: Some(false),
             ..spec
         };
         assert!(matches!(
