@@ -433,3 +433,54 @@ async fn ctr_uses_the_sudo_wrapper_of_the_k3s_node() {
         .unwrap();
     assert_eq!(version[0], "sh", "plain version call needs no wrapper");
 }
+
+#[tokio::test]
+async fn ctr_falls_back_to_the_sudo_of_other_nodes_on_the_machine() {
+    use infrazeug_api::builder::InfraBuilder;
+    use infrazeug_api::Targets;
+    let m = machine("agent", vec![], vec![]);
+    let nid = NodeId(Uuid::new_v4());
+    let node = infrazeug_core::infra::shell_node(
+        nid,
+        "step",
+        ShellOp::run(
+            ["sudo", "-n", "sh", "-c", "true"]
+                .map(String::from)
+                .to_vec(),
+        ),
+        Targets::Machine(m.id),
+    );
+    let infra = InfraBuilder::new()
+        .machine(m.clone())
+        .unwrap()
+        .node(node)
+        .unwrap()
+        .build()
+        .infra;
+    let report = RunReport {
+        entries: vec![infrazeug_core::report::RunReportEntry {
+            node_id: nid,
+            node_name: "n".into(),
+            machine_id: m.id,
+            status: NodeStatus::Changed,
+            duration: Default::default(),
+            message: None,
+        }],
+    };
+    let root = tempfile::tempdir().unwrap();
+    let exec = ProbeExec::new(&[("k3s", 0, K3S), ("k3s ctr", 0, CTR)]);
+    let (_, warnings) = run_hook_warnings(&infra, &report, &exec, &cfg(root.path()), true).await;
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let seen = exec.seen.lock().unwrap();
+    let ctr = seen
+        .iter()
+        .find(|a| a.iter().any(|t| t == "ctr"))
+        .expect("ctr call");
+    assert_eq!(&ctr[..3], ["sudo", "-n", "sh"], "{ctr:?}");
+    let k3s = stored(root.path(), "agent")
+        .components
+        .into_iter()
+        .find(|c| c.name == "k3s")
+        .unwrap();
+    assert!(k3s.children.iter().any(|c| c.name == "containerd"));
+}

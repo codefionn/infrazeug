@@ -6,13 +6,15 @@ infrazeug records a software bill of materials for each machine after a successf
 
 For each Remote or Container machine:
 
-- Host OS packages from dpkg, apk or rpm, plus the distro from `/etc/os-release`.
+- Host OS packages from dpkg, apk, rpm or pacman, plus the distro from `/etc/os-release`. pacman packages are `pkg:alpm` components without an `arch` qualifier.
 - For deb packages, the source package name and version (`infrazeug:source-name`, `infrazeug:source-version` component properties). For apk, the origin package. OSV keys distro advisories by source package, so the audit queries with these. Snapshots taken before this was added lack them and fall back to the binary name and version.
 - Helm releases and charts from `helm list`, and container images (reference and digest) from `kubectl get pods`, when a helm or kubectl node ran on that machine.
 
 - Applications found by probes and extras (k3s, rke2, helm, kubectl, anything you declare). See "Extra components".
 
 Local machines are skipped unless named in `SbomConfig::include_local`. Helm and kubectl nodes created at runtime by dynamic groups are not seen, so their cluster contents are missing.
+
+The helm and kubectl commands are read back from the nodes that ran, with their wrappers and global flags. In an `sh -c` script, a literal `export KUBECONFIG=/path` applies to the helm and plain kubectl commands after it that name no kubeconfig themselves.
 
 Opt out with `--no-sbom`, `INFRAZEUG_SBOM=0`, `SbomConfig::enabled`, or `SbomConfig::exclude` (by machine name).
 
@@ -70,7 +72,7 @@ These run on every eligible machine and need no setup. Turn them off with `SbomC
 | helm | `helm version --template '{{.Version}}'` | `pkg:github/helm/helm` | Go `helm.sh/helm/v3` |
 | kubectl | `kubectl version --client -o json` | `pkg:github/kubernetes/kubernetes` | Go `k8s.io/kubernetes` |
 
-The nested components carry `infrazeug:bundled-in=k3s`. `k3s ctr` needs the containerd socket, so it uses the `sudo` or `env` prefix of a `k3s kubectl` node on that machine, if there was one. Without that prefix and without root, it fails and you get a warning. k3s and Kubernetes are still recorded.
+The nested components carry `infrazeug:bundled-in=k3s`. `k3s ctr` needs the containerd socket, so it uses the `sudo` or `env` prefix of a `k3s kubectl` node on that machine, if there was one. Otherwise it uses the `sudo` (with flags, `sudo -n` preferred) of any other node that ran on the machine, unless that `sudo` switches to another user or group. Without a prefix and without root, it fails and you get a warning. k3s and Kubernetes are still recorded.
 
 ### Versions and OSV
 

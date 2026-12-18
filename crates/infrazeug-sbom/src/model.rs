@@ -10,6 +10,7 @@ pub enum PackageManager {
     Dpkg,
     Apk,
     Rpm,
+    Pacman,
 }
 
 impl PackageManager {
@@ -19,6 +20,7 @@ impl PackageManager {
             Self::Dpkg => "deb",
             Self::Apk => "apk",
             Self::Rpm => "rpm",
+            Self::Pacman => "alpm",
         }
     }
 }
@@ -57,6 +59,9 @@ impl Distro {
                 | "opensuse"
                 | "opensuse-leap"
                 | "opensuse-tumbleweed" => Some(PackageManager::Rpm),
+                "arch" | "archarm" | "manjaro" | "endeavouros" | "cachyos" => {
+                    Some(PackageManager::Pacman)
+                }
                 _ => None,
             })
     }

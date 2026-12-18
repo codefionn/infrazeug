@@ -75,6 +75,10 @@ mod tests {
     fn alpine_and_garbage() {
         let d = parse("ID=alpine\nVERSION_ID=3.19.1\n").unwrap();
         assert_eq!(d.package_manager(), Some(PackageManager::Apk));
+        let d = parse("NAME=\"Arch Linux\"\nID=arch\n").unwrap();
+        assert_eq!(d.package_manager(), Some(PackageManager::Pacman));
+        let d = parse("ID=cachyos\nID_LIKE=arch\n").unwrap();
+        assert_eq!(d.package_manager(), Some(PackageManager::Pacman));
         assert!(parse("").is_none());
         assert!(parse("not a file\n#comment\n").is_none());
     }

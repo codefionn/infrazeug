@@ -1,4 +1,4 @@
-//! Parsers for host package manager output (dpkg, apk, rpm).
+//! Parsers for host package manager output (dpkg, apk, rpm, pacman).
 //!
 //! All parsers skip malformed lines instead of failing: a half-readable
 //! package list is still a useful SBOM.
@@ -235,12 +235,43 @@ pub fn parse_rpm(out: &str, distro: Option<&Distro>) -> Vec<Component> {
         .collect()
 }
 
+/// Parse `pacman -Q`: one `name version` pair per line. The version is
+/// `[epoch:]pkgver-pkgrel`. pacman does not print the architecture here, so
+/// the purl has no `arch` qualifier.
+pub fn parse_pacman(out: &str, distro: Option<&Distro>) -> Vec<Component> {
+    out.lines()
+        .filter_map(|line| {
+            let mut f = line.split_whitespace();
+            let (name, full) = (f.next()?, f.next()?);
+            if f.next().is_some() {
+                return None;
+            }
+            let (epoch, ver) = match full.split_once(':') {
+                Some((e, v)) if !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()) => {
+                    (Some(e), v)
+                }
+                _ => (None, full),
+            };
+            let ver = nonempty(ver)?;
+            Some(package(
+                PackageManager::Pacman,
+                distro,
+                name,
+                ver,
+                None,
+                epoch,
+            ))
+        })
+        .collect()
+}
+
 /// Dispatch to the parser for `pm`.
 pub fn parse(pm: PackageManager, out: &str, distro: Option<&Distro>) -> Vec<Component> {
     match pm {
         PackageManager::Dpkg => parse_dpkg(out, distro),
         PackageManager::Apk => parse_apk(out, distro),
         PackageManager::Rpm => parse_rpm(out, distro),
+        PackageManager::Pacman => parse_pacman(out, distro),
     }
 }
 
@@ -394,6 +425,27 @@ mod tests {
         let c = parse_dpkg_status(text, None);
         assert_eq!(c.len(), 2);
         assert_eq!(c[0].name, "base-files");
+    }
+
+    #[test]
+    fn pacman_fixture() {
+        let arch = d("arch", "");
+        let arch = Distro {
+            version_id: None,
+            ..arch
+        };
+        let c = parse_pacman(
+            "bash 5.3.9-1\ncontainers-common 1:0.67.0-2\n\nbroken\nfoo 1 extra\n",
+            Some(&arch),
+        );
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].purl, "pkg:alpm/arch/bash@5.3.9-1?distro=arch");
+        assert_eq!(c[1].version.as_deref(), Some("1:0.67.0-2"));
+        assert_eq!(
+            c[1].purl,
+            "pkg:alpm/arch/containers-common@1%3A0.67.0-2?distro=arch"
+        );
+        assert!(parse_pacman("", None).is_empty());
     }
 
     #[test]

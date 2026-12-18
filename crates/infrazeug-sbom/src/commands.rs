@@ -30,6 +30,7 @@ pub fn os_packages(pm: PackageManager) -> Vec<String> {
             "--queryformat",
             "%{NAME}\\t%{EPOCH}\\t%{VERSION}\\t%{RELEASE}\\t%{ARCH}\\n",
         ],
+        PackageManager::Pacman => &["pacman", "-Q"],
     };
     v.iter().map(|s| s.to_string()).collect()
 }
@@ -230,6 +231,11 @@ mod tests {
         let a = os_packages(PackageManager::Rpm);
         assert_eq!(a[..3], ["rpm", "-qa", "--queryformat"]);
         assert!(a[3].contains("%{EPOCH}"));
+    }
+
+    #[test]
+    fn pacman_lists_name_and_version() {
+        assert_eq!(os_packages(PackageManager::Pacman), ["pacman", "-Q"]);
     }
 
     #[test]

@@ -497,6 +497,79 @@ fn k3s_wrapper(ctxs: &[KubeCtx]) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `sudo` with its flags, as a node that ran on `machine` used it. This is
+/// the fallback for `k3s ctr` on machines where no `k3s kubectl` node ran
+/// (agents and extra servers of a cluster): the playbook reaches root there
+/// through `sudo`, so the read-only probe does the same. A wrapper that
+/// switches to another user or group is not used. `sudo -n` wins over other
+/// forms because it never prompts.
+fn sudo_wrapper(infra: &Infra, report: &RunReport, machine: MachineId) -> Vec<String> {
+    fn walk(op: &ShellOp, out: &mut BTreeSet<Vec<String>>) {
+        match op {
+            ShellOp::Run { argv, .. } => {
+                if let Some(p) = sudo_prefix(argv) {
+                    out.insert(p);
+                }
+            }
+            ShellOp::Seq { steps } => steps.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut found = BTreeSet::new();
+    for e in &report.entries {
+        if e.machine_id != machine
+            || !matches!(e.status, NodeStatus::Changed | NodeStatus::Unchanged)
+        {
+            continue;
+        }
+        if let Some(NodeBody::Shell(op)) = infra
+            .nodes
+            .iter()
+            .find(|n| n.id == e.node_id)
+            .map(|n| &n.body)
+        {
+            walk(op, &mut found);
+        }
+    }
+    found
+        .iter()
+        .find(|p| p.iter().any(|t| t == "-n" || t == "--non-interactive"))
+        .or_else(|| found.iter().next())
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// `sudo` and its flags at the start of `tokens`. `None` when the command
+/// does not start with `sudo` or runs as another user or group.
+fn sudo_prefix(tokens: &[String]) -> Option<Vec<String>> {
+    if tokens.first().map(String::as_str) != Some("sudo") {
+        return None;
+    }
+    let mut keep = vec!["sudo".to_string()];
+    let mut i = 1;
+    while i < tokens.len() && tokens[i].starts_with('-') && tokens[i] != "--" {
+        let flag = tokens[i].as_str();
+        let other_identity = if flag.starts_with("--") {
+            flag.starts_with("--user")
+                || flag.starts_with("--group")
+                || flag.starts_with("--other-user")
+        } else {
+            flag.chars().any(|c| matches!(c, 'u' | 'g' | 'U'))
+        };
+        if other_identity {
+            return None;
+        }
+        let width = if wrapper_flag_takes_value("sudo", flag) {
+            2
+        } else {
+            1
+        };
+        keep.extend(tokens[i..(i + width).min(tokens.len())].iter().cloned());
+        i += width;
+    }
+    Some(keep)
+}
+
 /// Launch wrappers (`sudo`, `env ...`) in front of the first kubectl command,
 /// for the image scan: the k3s one if there is a `k3s kubectl`, else any.
 fn scan_wrapper(ctxs: &[KubeCtx]) -> Vec<String> {
@@ -803,7 +876,10 @@ async fn collect_inner(
 
     let mut cluster_ok = false;
     let ctxs = kube_contexts(infra, report, m.id);
-    let wrap = k3s_wrapper(&ctxs);
+    let mut wrap = k3s_wrapper(&ctxs);
+    if wrap.is_empty() {
+        wrap = sudo_wrapper(infra, report, m.id);
+    }
     let scan_wrap = scan_wrapper(&ctxs);
     let helm_fallback = helm_from_kubectl(&ctxs);
     let mut hints: Vec<cluster::HelmHint> = Vec::new();
@@ -930,8 +1006,19 @@ fn ctx_from_op(op: &ShellOp, out: &mut BTreeSet<KubeCtx>) {
             // every command segment is checked on its own.
             let sh = matches!(argv.first().map(String::as_str), Some("sh" | "bash"));
             if argv.len() >= 3 && sh && argv[1].starts_with('-') {
+                // `export KUBECONFIG=/path` earlier in the script applies to
+                // the helm and kubectl commands after it.
+                let mut exported: Option<String> = None;
                 for seg in shell_segments(&argv[2]) {
+                    if let Some(v) = exported_kubeconfig(&seg) {
+                        exported = v;
+                        continue;
+                    }
                     if let Some(c) = ctx_from_tokens(&seg) {
+                        let c = exported
+                            .as_deref()
+                            .and_then(|kc| with_kubeconfig(&c, &seg, kc))
+                            .unwrap_or(c);
                         out.insert(c);
                     }
                 }
@@ -940,6 +1027,38 @@ fn ctx_from_op(op: &ShellOp, out: &mut BTreeSet<KubeCtx>) {
         ShellOp::Seq { steps } => steps.iter().for_each(|s| ctx_from_op(s, out)),
         _ => {}
     }
+}
+
+/// The value of an `export KUBECONFIG=...` command. Outer `None`: this is not
+/// such a command. Inner `None`: the value is not a literal path (it is empty
+/// or expands a variable), so nothing is known about the commands after it.
+fn exported_kubeconfig(seg: &[String]) -> Option<Option<String>> {
+    if seg.first().map(String::as_str) != Some("export") {
+        return None;
+    }
+    let v = seg[1..]
+        .iter()
+        .find_map(|t| t.strip_prefix("KUBECONFIG="))?;
+    let literal = !v.is_empty() && !v.contains(['$', '`']);
+    Some(literal.then(|| v.to_string()))
+}
+
+/// `ctx` again with `env KUBECONFIG=<kubeconfig>` in front of the program, for
+/// a `helm` or plain `kubectl` command that names no kubeconfig itself.
+/// `k3s kubectl` is left alone: it has its own default.
+fn with_kubeconfig(ctx: &KubeCtx, seg: &[String], kubeconfig: &str) -> Option<KubeCtx> {
+    let (KubeCtx::Helm(p) | KubeCtx::Kubectl(p)) = ctx;
+    if p.iter()
+        .any(|t| t == "k3s" || t.starts_with("--kubeconfig") || t.starts_with("KUBECONFIG="))
+    {
+        return None;
+    }
+    let (_, i) = split_wrappers(seg);
+    let mut tokens = seg[..i].to_vec();
+    tokens.push("env".to_string());
+    tokens.push(format!("KUBECONFIG={kubeconfig}"));
+    tokens.extend(seg[i..].iter().cloned());
+    ctx_from_tokens(&tokens)
 }
 
 /// Flags that take no value, so the next token is not their argument.
@@ -1419,6 +1538,34 @@ mod tests {
         );
         // the wrapped program is what decides
         assert_eq!(ctx_from_tokens(&t("sudo -u deploy ls helm")), None);
+        // an exported KUBECONFIG reaches later helm and kubectl commands
+        let mut out = BTreeSet::new();
+        ctx_from_op(
+            &ShellOp::run(vec![
+                "sh".into(),
+                "-ec".into(),
+                "helm version\nexport KUBECONFIG=/etc/k.yaml\nhelm list -n a -q | grep x\n\
+                 sudo kubectl get ns; helm --kubeconfig /o status r; k3s kubectl get ns\n\
+                 export KUBECONFIG=\"$OTHER\"; helm status r"
+                    .into(),
+            ]),
+            &mut out,
+        );
+        assert_eq!(
+            out.into_iter().collect::<Vec<_>>(),
+            vec![
+                KubeCtx::Helm(t("env KUBECONFIG=/etc/k.yaml helm")),
+                KubeCtx::Helm(t("helm")),
+                KubeCtx::Helm(t("helm --kubeconfig /o")),
+                KubeCtx::Kubectl(t("k3s kubectl")),
+                KubeCtx::Kubectl(t("sudo env KUBECONFIG=/etc/k.yaml kubectl")),
+            ]
+        );
+        assert_eq!(sudo_prefix(&t("sudo -n sh -c x")), Some(t("sudo -n")));
+        assert_eq!(sudo_prefix(&t("sudo -E -- ls -l")), Some(t("sudo -E")));
+        assert_eq!(sudo_prefix(&t("sudo -u deploy ls")), None);
+        assert_eq!(sudo_prefix(&t("sudo -iu deploy ls")), None);
+        assert_eq!(sudo_prefix(&t("env A=1 sudo ls")), None);
         let mut out = BTreeSet::new();
         ctx_from_op(
             &ShellOp::run(vec![

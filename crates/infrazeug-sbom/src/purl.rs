@@ -47,9 +47,9 @@ pub fn build(
     out
 }
 
-/// purl for an OS package. `version` excludes the epoch. For dpkg the epoch
-/// is part of the purl version (`epoch:version`, with `:` percent-encoded);
-/// for other managers (rpm) it is the `epoch` qualifier.
+/// purl for an OS package. `version` excludes the epoch. For dpkg and pacman
+/// the epoch is part of the purl version (`epoch:version`, with `:`
+/// percent-encoded); for other managers (rpm) it is the `epoch` qualifier.
 pub fn os_package(
     pm: PackageManager,
     distro: Option<&Distro>,
@@ -59,7 +59,7 @@ pub fn os_package(
     epoch: Option<&str>,
 ) -> String {
     let distro_q = distro.map(Distro::qualifier).unwrap_or_default();
-    let dpkg = matches!(pm, PackageManager::Dpkg);
+    let dpkg = matches!(pm, PackageManager::Dpkg | PackageManager::Pacman);
     let full;
     let (version, epoch) = match epoch.filter(|_| dpkg) {
         Some(e) => {
