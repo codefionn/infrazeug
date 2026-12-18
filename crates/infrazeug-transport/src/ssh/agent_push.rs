@@ -345,10 +345,7 @@ mod tests {
             std::env::temp_dir().join(format!("infrazeug-agent-hash-{}", uuid::Uuid::new_v4()));
         tokio::fs::write(&path, b"abc").await.unwrap();
         let (first_name, first_digest) = agent_remote_name(&path).await.unwrap();
-        assert_eq!(
-            first_name,
-            format!("agent-{AGENT_VERSION}-{first_digest}")
-        );
+        assert_eq!(first_name, format!("agent-{AGENT_VERSION}-{first_digest}"));
         assert_eq!(
             first_digest,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

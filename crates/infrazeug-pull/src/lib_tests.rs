@@ -47,13 +47,13 @@ mod tests {
 
         // Signature from a non-trusted key: rejected.
         let rogue = generate_signing_key();
-        let body = crate::publish::tombstone_body(machine, "revoked", Some(&rogue), "evil").unwrap();
+        let body =
+            crate::publish::tombstone_body(machine, "revoked", Some(&rogue), "evil").unwrap();
         assert!(!tombstone_is_authentic(machine, &body, &trusted).unwrap());
 
         // Unknown action: rejected even when signed by a trusted key.
-        let body =
-            crate::publish::tombstone_body(machine, "wipe-everything", Some(&signer), "cli")
-                .unwrap();
+        let body = crate::publish::tombstone_body(machine, "wipe-everything", Some(&signer), "cli")
+            .unwrap();
         assert!(!tombstone_is_authentic(machine, &body, &trusted).unwrap());
 
         // Legacy plain text with trusted signers configured: rejected.
@@ -62,13 +62,9 @@ mod tests {
         assert!(tombstone_is_authentic(machine, b"revoked", &[]).unwrap());
 
         // Correct signed tombstone: accepted.
-        let body = crate::publish::tombstone_body(
-            machine,
-            "revoke-with-teardown",
-            Some(&signer),
-            "cli",
-        )
-        .unwrap();
+        let body =
+            crate::publish::tombstone_body(machine, "revoke-with-teardown", Some(&signer), "cli")
+                .unwrap();
         assert!(tombstone_is_authentic(machine, &body, &trusted).unwrap());
         // …and only for the machine it was signed for.
         assert!(!tombstone_is_authentic(Uuid::new_v4(), &body, &trusted).unwrap());

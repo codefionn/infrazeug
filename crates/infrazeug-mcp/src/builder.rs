@@ -114,7 +114,11 @@ impl McpBuilder {
     ///
     /// `token`, when set, is required of every client as
     /// `Authorization: Bearer <token>`. Non-loopback binds require a token.
-    pub async fn serve_http(self, bind: impl AsRef<str>, token: Option<String>) -> anyhow::Result<()> {
+    pub async fn serve_http(
+        self,
+        bind: impl AsRef<str>,
+        token: Option<String>,
+    ) -> anyhow::Result<()> {
         let executor = self
             .executor
             .ok_or_else(|| anyhow::anyhow!("no InfraExecutor configured for the MCP server"))?;

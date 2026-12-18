@@ -46,7 +46,9 @@ pub async fn run_mcp_watch(
         let serve_cancel = session_cancel.clone();
         let mut serve_task = tokio::spawn(async move {
             if let Some(bind) = serve_bind {
-                proxy_serve.serve_http(&bind, serve_token, serve_cancel).await
+                proxy_serve
+                    .serve_http(&bind, serve_token, serve_cancel)
+                    .await
             } else {
                 proxy_serve.serve_stdio(serve_cancel).await
             }

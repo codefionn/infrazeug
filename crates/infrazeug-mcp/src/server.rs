@@ -28,8 +28,8 @@ use crate::exec::{InfraExecutor, ToolRun};
 use crate::sbom::{
     self, SbomAuditInput, SbomQueryInput, SbomToolError, SBOM_AUDIT, SBOM_QUERY, SBOM_URI_PREFIX,
 };
-use infrazeug_sbom::{cache::Cache, time, Store};
 use infrazeug_core::GraphView;
+use infrazeug_sbom::{cache::Cache, time, Store};
 
 pub(crate) struct InfraServer {
     ctx: McpCtx,

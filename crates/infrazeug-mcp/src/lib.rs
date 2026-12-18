@@ -29,8 +29,8 @@ mod builtins;
 mod ctx;
 mod docs;
 mod exec;
-mod sbom;
 pub mod http;
+mod sbom;
 mod server;
 mod watch;
 
@@ -39,6 +39,6 @@ pub use builder::McpBuilder;
 pub use building::BuildingExecutor;
 pub use ctx::McpCtx;
 pub use docs::{DOCS_API_INDEX_URI, DOCS_NAME, DOCS_URI};
-pub use sbom::{SBOM_AUDIT, SBOM_QUERY, SBOM_URI_PREFIX};
 pub use exec::{CaptureOut, InfraExecutor, ToolRun};
+pub use sbom::{SBOM_AUDIT, SBOM_QUERY, SBOM_URI_PREFIX};
 pub use watch::WatchProxy;

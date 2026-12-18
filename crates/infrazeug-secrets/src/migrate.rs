@@ -232,7 +232,9 @@ mod tests {
 
     #[tokio::test]
     async fn stripping_auth_from_sealed_envelope_is_rejected() {
-        use crate::envelope::{generate_dek, seal_envelope_auth, verify_envelope_auth, ENVELOPE_AUTH_VERSION};
+        use crate::envelope::{
+            generate_dek, seal_envelope_auth, verify_envelope_auth, ENVELOPE_AUTH_VERSION,
+        };
 
         let dek = generate_dek();
         let mut envelope = DataKeyEnvelope {

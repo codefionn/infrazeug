@@ -49,11 +49,16 @@ pub fn emit_secret() -> Result<()> {
 pub fn write_secret_file(path: &Path, secret: &[u8]) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let dir = path.parent().ok_or_else(|| {
-        CoreError::other(format!("secret path {} has no parent directory", path.display()))
+        CoreError::other(format!(
+            "secret path {} has no parent directory",
+            path.display()
+        ))
     })?;
     let tmp = dir.join(format!(
         ".{}.tmp-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("secret"),
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("secret"),
         uuid::Uuid::new_v4()
     ));
     let write = || -> std::io::Result<()> {
@@ -111,7 +116,10 @@ mod tests {
         // The symlink was replaced, not followed: the victim is untouched and
         // the secret landed in the requested path with tight permissions.
         assert_eq!(std::fs::read(&victim).unwrap(), b"original");
-        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_file());
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_file());
         assert_eq!(std::fs::read(&path).unwrap(), b"hunter2");
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -35,7 +35,13 @@ impl Fido2Provider {
     /// The fixture provider stands in for a hardware `hmac-secret` operation;
     /// without stretching, a captured `keys/<id>.dkey` could be brute-forced
     /// offline against the (typically 4-8 digit) PIN with one hash per guess.
-    fn stretch_pin(&self, salt: &[u8; 16], m_cost: u32, t_cost: u32, p_cost: u32) -> Result<[u8; 32]> {
+    fn stretch_pin(
+        &self,
+        salt: &[u8; 16],
+        m_cost: u32,
+        t_cost: u32,
+        p_cost: u32,
+    ) -> Result<[u8; 32]> {
         use argon2::{Algorithm, Argon2, Params, Version};
         let argon = Argon2::new(
             Algorithm::Argon2id,
@@ -95,8 +101,7 @@ impl Fido2Provider {
 }
 
 fn hex16(s: &str) -> Result<[u8; 16]> {
-    let bytes =
-        hex::decode(s).map_err(|e| SecretsError::Provider(format!("bad kdf_salt: {e}")))?;
+    let bytes = hex::decode(s).map_err(|e| SecretsError::Provider(format!("bad kdf_salt: {e}")))?;
     let arr: [u8; 16] = bytes
         .try_into()
         .map_err(|_| SecretsError::Provider("kdf_salt must be 16 bytes".into()))?;
@@ -194,9 +199,7 @@ mod tests {
         let dek = generate_dek();
         let provider = Fido2Provider::new("cred-test", "1234");
         let ch = challenge("prod", &[1u8; 32]);
-        let secret = provider
-            .hmac_secret(provider.pin.as_bytes(), &ch)
-            .unwrap();
+        let secret = provider.hmac_secret(provider.pin.as_bytes(), &ch).unwrap();
         let kek = provider.derive_kek(&secret, "prod");
         let entry = RecipientEntry {
             kind: ProviderKind::Fido2,

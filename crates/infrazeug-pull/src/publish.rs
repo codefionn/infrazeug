@@ -151,10 +151,7 @@ pub fn tombstone_is_authentic(
     trusted_signers: &[[u8; 32]],
 ) -> Result<bool> {
     if let Ok(tomb) = serde_cbor::from_slice::<SignedTombstone>(body) {
-        if !matches!(
-            tomb.action.as_str(),
-            "revoked" | "revoke-with-teardown"
-        ) {
+        if !matches!(tomb.action.as_str(), "revoked" | "revoke-with-teardown") {
             return Ok(false);
         }
         let digest = tombstone_digest(machine, &tomb.action);

@@ -37,7 +37,10 @@ impl std::fmt::Debug for RecipientEntry {
         f.debug_struct("RecipientEntry")
             .field("kind", &self.kind)
             .field("label", &self.label)
-            .field("wrapped_key", &format_args!("<{} bytes>", self.wrapped_key.len()))
+            .field(
+                "wrapped_key",
+                &format_args!("<{} bytes>", self.wrapped_key.len()),
+            )
             .field("params", &self.params)
             .finish()
     }

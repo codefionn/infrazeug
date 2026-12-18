@@ -125,10 +125,7 @@ where
     let authenticated = token.is_some();
     if let Some(token) = token {
         let token = Arc::new(token);
-        router = router.layer(axum::middleware::from_fn_with_state(
-            token,
-            require_bearer,
-        ));
+        router = router.layer(axum::middleware::from_fn_with_state(token, require_bearer));
     }
     let listener = tokio::net::TcpListener::bind(addr)
         .await

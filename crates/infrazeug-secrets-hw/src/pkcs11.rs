@@ -85,7 +85,9 @@ impl Pkcs11Provider {
             let salt_hex = params
                 .get("kdf_salt")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| SecretsError::Provider("pkcs11 recipient missing kdf_salt".into()))?;
+                .ok_or_else(|| {
+                    SecretsError::Provider("pkcs11 recipient missing kdf_salt".into())
+                })?;
             let salt = hex16(salt_hex)?;
             let m = kdf_cost(params, "kdf_m", KDF_M_COST)?;
             let t = kdf_cost(params, "kdf_t", KDF_T_COST)?;

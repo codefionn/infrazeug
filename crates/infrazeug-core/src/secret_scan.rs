@@ -761,7 +761,8 @@ fn scrub_text(text: &str) -> String {
     // handled by the basic-auth pass below. `key=value` words are checked per
     // part so `token=ghp_…` is caught.
     let mut rebuilt = String::with_capacity(scrubbed.len());
-    for word in scrubbed.split_inclusive(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',')
+    for word in
+        scrubbed.split_inclusive(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',')
     {
         let trimmed =
             word.trim_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',');
@@ -1328,7 +1329,10 @@ mod tests {
         let tok: String = {
             // Deterministic high-entropy base64ish token with letters+digits.
             let mut s = String::new();
-            let alphabet: Vec<char> = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".chars().collect();
+            let alphabet: Vec<char> =
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+                    .chars()
+                    .collect();
             for i in 0..48 {
                 s.push(alphabet[(i * 37 + 11) % alphabet.len()]);
             }

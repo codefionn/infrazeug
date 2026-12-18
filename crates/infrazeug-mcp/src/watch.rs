@@ -214,8 +214,10 @@ impl ServerHandler for WatchProxy {
         // SBOM resources come from the playbook child, which knows the store.
         if let Some(peer) = &*self.inner.live.read().await {
             let live = peer.list_all_resources().await.map_err(service_err)?;
-            out.resources
-                .extend(live.into_iter().filter(|r| r.uri.starts_with(SBOM_URI_PREFIX)));
+            out.resources.extend(
+                live.into_iter()
+                    .filter(|r| r.uri.starts_with(SBOM_URI_PREFIX)),
+            );
         }
         Ok(out)
     }
@@ -294,8 +296,8 @@ mod tests {
 
     #[tokio::test]
     async fn sbom_resources_forward_to_live_child() {
-        use async_trait::async_trait;
         use crate::{InfraExecutor, McpBuilder, ToolRun};
+        use async_trait::async_trait;
         use infrazeug_core::Infra;
 
         struct NoExec;

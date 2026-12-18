@@ -796,10 +796,8 @@ fn vex_has_one_entry_per_id_with_per_affect_analysis_and_cvss_method() {
         }
     }
     let props = dsa[0]["properties"].as_array().unwrap();
-    assert!(props
-        .iter()
-        .any(|p| p["name"] == "infrazeug:not-affected"
-            && p["value"].as_str().unwrap().contains("patched")));
+    assert!(props.iter().any(|p| p["name"] == "infrazeug:not-affected"
+        && p["value"].as_str().unwrap().contains("patched")));
     assert_eq!(dsa[0]["ratings"][0]["method"], "CVSSv31");
 
     // A 3.0 vector is labelled CVSSv3.
@@ -831,7 +829,10 @@ fn vex_names_via_in_vulnerability_properties() {
         .unwrap();
     let props = e["properties"].as_array().unwrap();
     assert!(props.iter().any(|p| p["name"] == "infrazeug:via"
-        && p["value"].as_str().unwrap().ends_with("shop/php:8.2-fpm (helm web/shop)")));
+        && p["value"]
+            .as_str()
+            .unwrap()
+            .ends_with("shop/php:8.2-fpm (helm web/shop)")));
 }
 
 #[test]

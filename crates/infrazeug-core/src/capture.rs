@@ -157,7 +157,10 @@ pub fn capture_is_secret(
         let crate::node::NodeBody::Shell(op) = &owner.body else {
             continue;
         };
-        if infrazeug_shell::secret_capture_refs(op).iter().any(&is_secret_ref) {
+        if infrazeug_shell::secret_capture_refs(op)
+            .iter()
+            .any(&is_secret_ref)
+        {
             return true;
         }
     }
@@ -239,14 +242,16 @@ mod tests {
         let mut infra = Infra::new();
         infra = infra
             .add_node(
-                NodeBuilder::shell(producer, ShellOp::run(vec!["gen".into()]), crate::node::Targets::All)
-                    .build(),
+                NodeBuilder::shell(
+                    producer,
+                    ShellOp::run(vec!["gen".into()]),
+                    crate::node::Targets::All,
+                )
+                .build(),
             )
             .unwrap();
         infra = infra
-            .add_node(
-                NodeBuilder::shell(consumer, consumer_op, crate::node::Targets::All).build(),
-            )
+            .add_node(NodeBuilder::shell(consumer, consumer_op, crate::node::Targets::All).build())
             .unwrap();
         infra
     }

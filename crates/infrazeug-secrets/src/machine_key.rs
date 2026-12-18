@@ -66,8 +66,8 @@ impl MachineKeyPair {
         // the machine secret key can never be redirected to another file.
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             use rand::RngCore;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let dir = path
                 .parent()
                 .ok_or_else(|| SecretsError::Io("key path has no parent directory".into()))?;
