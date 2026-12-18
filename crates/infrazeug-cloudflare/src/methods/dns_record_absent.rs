@@ -1,4 +1,5 @@
-//! Ensure every DNS record at a name has a given type is absent.
+//! Ensure every DNS record at a name has a given type is absent, optionally
+//! narrowed to one exact content value.
 
 use crate::client::CloudflareClientSource;
 use async_trait::async_trait;
@@ -22,7 +23,9 @@ fn default_record_type() -> String {
 }
 
 /// DNS records to remove. Matching is deliberately exact on both FQDN and type,
-/// so unrelated records at the same name remain untouched.
+/// so unrelated records at the same name remain untouched. Set
+/// [`content`](Self::content) to remove one value of a multi-valued set (one
+/// MX host, one TXT string) and keep its siblings.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct EnsureDnsRecordAbsentInput {
     /// Zone id (32-char hex). Provide this or [`zone_name`](Self::zone_name).
@@ -36,6 +39,10 @@ pub struct EnsureDnsRecordAbsentInput {
     /// Exact DNS record type to remove.
     #[serde(default = "default_record_type")]
     pub record_type: String,
+    /// Only remove records whose content equals this value exactly. `None`
+    /// removes every record with the name and type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
 }
 
 /// A successful absence check. `EnsureResource` models the desired absence as
@@ -99,7 +106,14 @@ impl DnsRecordAbsentResource {
 fn matching_records(records: Vec<DnsRecord>, spec: &EnsureDnsRecordAbsentInput) -> Vec<DnsRecord> {
     records
         .into_iter()
-        .filter(|record| record.name == spec.name && record.record_type == spec.record_type)
+        .filter(|record| {
+            record.name == spec.name
+                && record.record_type == spec.record_type
+                && spec
+                    .content
+                    .as_deref()
+                    .is_none_or(|content| record.content == content)
+        })
         .collect()
 }
 
@@ -191,5 +205,30 @@ mod tests {
         let matched = matching_records(records, &spec);
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn content_filter_keeps_sibling_values() {
+        let txt = |id: &str, content: &str| DnsRecord {
+            id: Some(id.into()),
+            name: "example.com".into(),
+            record_type: "TXT".into(),
+            content: content.into(),
+            ..Default::default()
+        };
+        let spec = EnsureDnsRecordAbsentInput {
+            name: "example.com".into(),
+            record_type: "TXT".into(),
+            content: Some("v=spf1 include:old.example -all".into()),
+            ..Default::default()
+        };
+        let records = vec![
+            txt("old", "v=spf1 include:old.example -all"),
+            txt("verify", "site-verification=abc"),
+        ];
+
+        let matched = matching_records(records, &spec);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id.as_deref(), Some("old"));
     }
 }

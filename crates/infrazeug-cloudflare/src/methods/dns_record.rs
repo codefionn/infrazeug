@@ -112,6 +112,11 @@ impl DnsRecordResource {
     /// and only fall back to the first name+type match when none matches exactly
     /// (the genuine content-drift case, where reconcile then updates it).
     ///
+    /// Multi-valued types (MX, TXT, SRV, CAA, NS) never fall back: their content
+    /// is the identity, so a fallback would overwrite a sibling (a verification
+    /// TXT, the other MX host). A missing value is created instead; remove stale
+    /// values with `ensure_dns_record_absent` and its `content` filter.
+    ///
     /// Lists by name only (no `type` filter) to stay robust to query quirks.
     async fn find_managed(
         &self,
@@ -176,8 +181,9 @@ fn is_record_already_exists(err: &CloudflareError) -> bool {
 /// Among records sharing the spec's name+type, prefer the one whose content
 /// (and priority, when the spec sets it) matches exactly — the record this spec
 /// manages — falling back to the first name+type match for the content-drift
-/// case. See [`DnsRecordResource::find_managed`].
+/// case of single-valued types. See [`DnsRecordResource::find_managed`].
 fn pick_managed(records: Vec<DnsRecord>, spec: &EnsureDnsRecordInput) -> Option<DnsRecord> {
+    let allow_fallback = !is_multi_valued(&spec.record_type);
     let mut fallback = None;
     for r in records {
         if r.name != spec.name || r.record_type != spec.record_type {
@@ -188,9 +194,19 @@ fn pick_managed(records: Vec<DnsRecord>, spec: &EnsureDnsRecordInput) -> Option<
         if content_matches && priority_matches {
             return Some(r);
         }
-        fallback.get_or_insert(r);
+        if allow_fallback {
+            fallback.get_or_insert(r);
+        }
     }
     fallback
+}
+
+/// Record types where one name legitimately holds several values at once.
+fn is_multi_valued(record_type: &str) -> bool {
+    matches!(
+        record_type.to_ascii_uppercase().as_str(),
+        "MX" | "TXT" | "SRV" | "CAA" | "NS"
+    )
 }
 
 fn to_output(zone_id: &str, record: DnsRecord) -> Option<EnsureDnsRecordOutput> {
@@ -479,6 +495,33 @@ mod tests {
             pick_managed(vec![a], &spec).unwrap().id.as_deref(),
             Some("a1")
         );
+    }
+
+    #[test]
+    fn multi_valued_types_never_fall_back_to_a_sibling() {
+        // Switching MX providers: the new secondary must be created, not written
+        // over the new primary that happens to be listed first.
+        let primary = mx("mail.example.net", 10, "primary");
+        let mut spec = mx_spec();
+        spec.content = "mailsec.example.net".into();
+        spec.priority = Some(20);
+        assert!(pick_managed(vec![primary], &spec).is_none());
+
+        // A changed SPF must not overwrite a verification TXT at the apex.
+        let verify = DnsRecord {
+            id: Some("verify".into()),
+            name: "codefionn.eu".into(),
+            record_type: "TXT".into(),
+            content: "site-verification=abc".into(),
+            ..Default::default()
+        };
+        let spf = EnsureDnsRecordInput {
+            name: "codefionn.eu".into(),
+            record_type: "TXT".into(),
+            content: "v=spf1 -all".into(),
+            ..Default::default()
+        };
+        assert!(pick_managed(vec![verify], &spf).is_none());
     }
 
     #[test]

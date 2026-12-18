@@ -102,7 +102,8 @@ impl CloudflareInfraBuilder {
         })
     }
 
-    /// Ensure no DNS records with this exact name and type remain.
+    /// Ensure no DNS records with this exact name and type (and content, when
+    /// `input.content` is set) remain.
     pub fn ensure_dns_record_absent(
         self,
         node_id: NodeId,
